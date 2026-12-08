@@ -1,0 +1,57 @@
+{
+  "snowDensity": {
+    "type": "slider",
+    "text": "下雪密度 (%)",
+    "min": 30,
+    "max": 200,
+    "step": 5,
+    "value": 100
+  },
+  "windStrength": {
+    "type": "slider",
+    "text": "风力与风向",
+    "min": -100,
+    "max": 100,
+    "step": 5,
+    "value": 15
+  },
+  "auroraIntensity": {
+    "type": "slider",
+    "text": "极光亮度 (%)",
+    "min": 0,
+    "max": 100,
+    "step": 5,
+    "value": 75
+  },
+  "treeLightMode": {
+    "type": "dropdown",
+    "text": "圣诞树彩灯模式",
+    "value": 0,
+    "items": ["暖金呼吸", "节日缤纷", "冰蓝极光", "星河闪烁"]
+  },
+  "autoPlow": {
+    "type": "checkbox",
+    "text": "底部铲雪车自动除雪",
+    "value": true
+  },
+  "showCountdown": {
+    "type": "checkbox",
+    "text": "显示圣诞倒计时与时钟",
+    "value": true
+  },
+  "showMockIcons": {
+    "type": "checkbox",
+    "text": "显示模拟文件图标（演示边框积雪）",
+    "value": false
+  },
+  "soundEnabled": {
+    "type": "checkbox",
+    "text": "开启交互音效",
+    "value": true
+  },
+  "musicBoxEnabled": {
+    "type": "checkbox",
+    "text": "开启轻柔圣诞八音盒",
+    "value": false
+  }
+}

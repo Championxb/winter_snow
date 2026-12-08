@@ -1,0 +1,36 @@
+# 依赖目录
+node_modules/
+web/node_modules/
+
+# 前端与壁纸包构建产物
+web/dist/
+dist/
+
+# .NET 构建产物与自动同步的 wwwroot
+host/ChristmasWallpaperHost/bin/
+host/ChristmasWallpaperHost/obj/
+host/ChristmasWallpaperHost/wwwroot/
+
+# IDE 与编辑器配置
+.vs/
+.vscode/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.idea/
+
+# 系统与日志文件
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# 测试覆盖率与本地环境变量
+coverage/
+.env
+.env.local
+.env.*.local

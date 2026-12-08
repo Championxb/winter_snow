@@ -1,0 +1,23 @@
+{
+  "name": "winterglow-christmas-wallpaper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Windows 圣诞节氛围交互壁纸核心渲染引擎（兼容独立 WebView2 宿主 / Wallpaper Engine / Lively Wallpaper）",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7",
+    "vitest": "^2.1.8"
+  },
+  "dependencies": {
+    "@types/three": "^0.187.0",
+    "three": "^0.187.0"
+  }
+}
