@@ -6,6 +6,16 @@ import {
   getSnowGrainCanvas,
   getSoftFlakeSprite,
 } from '../utils/OpticalLights';
+import {
+  getEffectiveWindowZ,
+  getOccludingWindows,
+  getWindowsAboveZ,
+  isPointOccludedByUpperWindow,
+  isWindowObstacle,
+  sortWindowsBackToFront,
+  withUpperWindowsClip,
+  withWindowOcclusionClip,
+} from '../utils/WindowOcclusion';
 import type { SnowHeightmap } from './SnowHeightmap';
 
 /** 窗口实时运动学状态（供雪堆惯性、彩条摆动与窗顶雪人平衡共享） */
@@ -322,6 +332,8 @@ interface FallingIcicle {
   spin: number;
   life: number;
   maxLife: number;
+  sourceWindowId?: string;
+  sourceZ?: number;
 }
 
 /** 冰凌撞击地面或下层窗口时飞溅的晶莹多面体冰屑 */
@@ -347,6 +359,8 @@ interface IcicleDrop {
   r: number;
   life: number;
   maxLife: number;
+  sourceWindowId?: string;
+  sourceZ?: number;
 }
 
 interface IcicleNode {
@@ -375,6 +389,8 @@ interface FallingSnowChunk {
   releaseDelay: number;
   /** 碎裂代数（0=原始大块，1=撞击下层窗口后飞溅的次级碎块） */
   generation: number;
+  sourceWindowId?: string;
+  sourceZ?: number;
 }
 
 interface WindowMoveSample {
@@ -411,6 +427,8 @@ interface ObstacleSnowCap {
   visualLiftY: number;
   /** 内部交替休止角扫描奇偶 */
   relaxParity: number;
+  /** 最近一帧的窗口有效前景深度（窗口关闭后仍可用于坠落碎块防穿模裁剪） */
+  effectiveZ: number;
 }
 
 /**
@@ -503,7 +521,7 @@ export class SnowPhysicsSystem {
 
   /** 判断窗口是否为最大化或贴近屏幕顶部的软件窗口（需要避让右上角控制按钮区） */
   public isMaximizedOrTopDockedWindow(rect: ObstacleRect): boolean {
-    if (rect.kind !== 'window') return false;
+    if (!isWindowObstacle(rect)) return false;
     return (
       Boolean((rect as ObstacleRect & { isMaximized?: boolean }).isMaximized) ||
       rect.y <= 16
@@ -517,7 +535,7 @@ export class SnowPhysicsSystem {
    * - 普通浮动窗口：返回 0，保持完整窗顶雪毯与左右圆润垂檐。
    */
   public getWindowCaptionClearWidth(rect: ObstacleRect): number {
-    if (rect.kind !== 'window') return 0;
+    if (!isWindowObstacle(rect)) return 0;
     const isMaxOrTopWide =
       Boolean((rect as ObstacleRect & { isMaximized?: boolean }).isMaximized) ||
       (rect.y <= 16 && rect.width >= this.width * 0.75);
@@ -618,6 +636,12 @@ export class SnowPhysicsSystem {
     }
     const clearW = this.getWindowCaptionClearWidth(cap.rect);
     if (clearW > 0 && screenX >= cap.rect.x + cap.rect.width - clearW) {
+      return 0;
+    }
+    if (
+      isWindowObstacle(cap.rect) &&
+      isPointOccludedByUpperWindow(screenX, cap.rect.y, windowId, this.activeObstacles)
+    ) {
       return 0;
     }
     const exact = Math.max(0, Math.min(cap.slots.length - 1, (screenX - cap.rect.x) / this.slotWidth));
@@ -800,16 +824,121 @@ export class SnowPhysicsSystem {
     return hasSnow;
   }
 
+  /**
+   * 清理软件窗口被更上层窗口压住的顶边积雪槽位与侧边框挂霜，
+   * 确保下层窗口被覆盖段物理积雪严格归零，绝不穿透顶层窗口偷偷积雪
+   */
+  private clearOccludedCapRegions(cap: ObstacleSnowCap, obstacles: ObstacleRect[]): void {
+    const rect = cap.rect;
+    if (!isWindowObstacle(rect)) return;
+    const occluders = getOccludingWindows(rect.id, obstacles);
+    if (occluders.length === 0) return;
+
+    const slots = cap.slots;
+    for (let i = 0; i < slots.length; i++) {
+      if (slots[i] <= 0) continue;
+      const wx = rect.x + (i + 0.5) * this.slotWidth;
+      for (let j = 0; j < occluders.length; j++) {
+        const topWin = occluders[j];
+        if (
+          wx >= topWin.x &&
+          wx <= topWin.x + topWin.width &&
+          rect.y >= topWin.y &&
+          rect.y <= topWin.y + topWin.height
+        ) {
+          slots[i] = 0;
+          break;
+        }
+      }
+    }
+
+    const leftX = rect.x;
+    const rightX = rect.x + rect.width;
+    for (let ei = 0; ei < cap.leftEdgeFrost.length; ei++) {
+      const fy = rect.y + ei * 8 + 4;
+      if (cap.leftEdgeFrost[ei] > 0) {
+        for (let j = 0; j < occluders.length; j++) {
+          const topWin = occluders[j];
+          if (
+            leftX >= topWin.x &&
+            leftX <= topWin.x + topWin.width &&
+            fy >= topWin.y &&
+            fy <= topWin.y + topWin.height
+          ) {
+            cap.leftEdgeFrost[ei] = 0;
+            break;
+          }
+        }
+      }
+      if (cap.rightEdgeFrost[ei] > 0) {
+        for (let j = 0; j < occluders.length; j++) {
+          const topWin = occluders[j];
+          if (
+            rightX >= topWin.x &&
+            rightX <= topWin.x + topWin.width &&
+            fy >= topWin.y &&
+            fy <= topWin.y + topWin.height
+          ) {
+            cap.rightEdgeFrost[ei] = 0;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  /** 解析坠落雪块/冰凌/水珠应被哪些更顶层的软件窗口裁剪 */
+  private getDebrisOccluders(sourceWindowId?: string, sourceZ?: number): ObstacleRect[] {
+    if (this.activeObstacles.length === 0) return [];
+    if (sourceWindowId) {
+      const hasSource = this.activeObstacles.some(
+        (o) => isWindowObstacle(o) && o.id === sourceWindowId
+      );
+      if (hasSource) {
+        return getOccludingWindows(sourceWindowId, this.activeObstacles);
+      }
+    }
+    if (sourceZ !== undefined && Number.isFinite(sourceZ)) {
+      return getWindowsAboveZ(sourceZ, this.activeObstacles);
+    }
+    return [];
+  }
+
+  /** 判断某点 ± 半径包围盒是否与给定上层窗口列表任一窗口重叠 */
+  private overlapsAnyOccluder(
+    x: number,
+    y: number,
+    rx: number,
+    ry: number,
+    occluders: ObstacleRect[]
+  ): boolean {
+    for (let i = 0; i < occluders.length; i++) {
+      const w = occluders[i];
+      if (
+        x + rx >= w.x &&
+        x - rx <= w.x + w.width &&
+        y + ry >= w.y &&
+        y - ry <= w.y + w.height
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** 同步最新桌面文件图标与软件窗口矩形，追踪运动学速度/加速度并驱动真实惯性物理 */
   public setObstacles(obstacles: ObstacleRect[], shakeToClear = true): void {
     this.activeObstacles = obstacles;
     const seen = new Set<string>();
     const now = performance.now();
+    const totalObs = obstacles.length;
 
-    for (const rect of obstacles) {
+    for (let obsIdx = 0; obsIdx < totalObs; obsIdx++) {
+      const rect = obstacles[obsIdx];
       if (rect.width < 16 || rect.height < 12) continue;
       seen.add(rect.id);
-      const isWindow = rect.kind === 'window';
+      const isWindow = isWindowObstacle(rect);
+      const effZ = isWindow ? getEffectiveWindowZ(rect, obsIdx, totalObs) : 0;
       const existing = this.caps.get(rect.id);
 
       if (!existing) {
@@ -926,8 +1055,10 @@ export class SnowPhysicsSystem {
           visualShearX: 0,
           visualLiftY: 0,
           relaxParity: 0,
+          effectiveZ: effZ,
         });
       } else {
+        existing.effectiveZ = effZ;
         const dx = rect.x - existing.rect.x;
         const dy = rect.y - existing.rect.y;
         const movedDist = Math.hypot(dx, dy);
@@ -1023,7 +1154,7 @@ export class SnowPhysicsSystem {
     // 移除已关闭/最小化的窗口或图标：将窗口顶部整条积雪化作多尺度雪块与冰凌级联坠落！
     for (const [id, cap] of this.caps.entries()) {
       if (!seen.has(id)) {
-        const isWin = cap.rect.kind === 'window';
+        const isWin = isWindowObstacle(cap.rect);
         if (isWin) {
           this.collapseCapToChunks(cap, cap.kinematics.vx * 0.16, 12, true);
           this.windowClosedCallback?.(id, cap.rect);
@@ -1039,6 +1170,13 @@ export class SnowPhysicsSystem {
           }
         }
         this.caps.delete(id);
+      }
+    }
+
+    // 多软件窗口堆叠遮挡同步：将所有被更上层窗口压住的下层窗雪槽与侧霜即时清零
+    for (const cap of this.caps.values()) {
+      if (isWindowObstacle(cap.rect)) {
+        this.clearOccludedCapRegions(cap, obstacles);
       }
     }
   }
@@ -1114,7 +1252,9 @@ export class SnowPhysicsSystem {
           dir * (2.6 + Math.random() * 3.8),
           Math.max(2.2, shearTake * 0.65),
           0,
-          0
+          0,
+          nextRect.id,
+          cap.effectiveZ
         );
         this.spawnSnowBurst(edgeX, edgeY, 4, throwVx * 0.65, -28);
         cap.tearCooldown = 0.14;
@@ -1160,7 +1300,9 @@ export class SnowPhysicsSystem {
               (Math.random() - 0.5) * 7.2 + lagDirX * 2.2,
               Math.max(1.8, take * 0.58),
               0,
-              0
+              0,
+              nextRect.id,
+              cap.effectiveZ
             );
           }
           this.spawnSnowBurst(cx, cy, 3 + Math.round(severity * 4), vx * 0.7, vy - 10);
@@ -1200,7 +1342,9 @@ export class SnowPhysicsSystem {
             (Math.random() - 0.5) * 5.2,
             Math.max(1.8, peel * 0.55),
             0,
-            0
+            0,
+            nextRect.id,
+            cap.effectiveZ
           );
         }
       }
@@ -1275,6 +1419,8 @@ export class SnowPhysicsSystem {
         spin: (Math.random() - 0.5) * 8.5 + Math.sign(impulseVx || 1) * 2.4,
         life: 0,
         maxLife: 1.6 + Math.random() * 0.5,
+        sourceWindowId: rect.id,
+        sourceZ: cap.effectiveZ,
       });
     }
     if (snapped < maxSnap) {
@@ -1296,6 +1442,8 @@ export class SnowPhysicsSystem {
           spin: (Math.random() - 0.5) * 9.0 + Math.sign(impulseVx || 1) * 2.2,
           life: 0,
           maxLife: 1.5 + Math.random() * 0.5,
+          sourceWindowId: rect.id,
+          sourceZ: cap.effectiveZ,
         });
       }
     }
@@ -1377,7 +1525,9 @@ export class SnowPhysicsSystem {
     spin: number,
     volume: number,
     releaseDelay: number,
-    generation: number
+    generation: number,
+    sourceWindowId?: string,
+    sourceZ?: number
   ): void {
     if (this.fallingChunks.length >= 210) return;
     this.fallingChunks.push({
@@ -1393,6 +1543,8 @@ export class SnowPhysicsSystem {
       seed: Math.random() * 1000,
       releaseDelay,
       generation,
+      sourceWindowId,
+      sourceZ,
     });
   }
 
@@ -1447,7 +1599,9 @@ export class SnowPhysicsSystem {
           (Math.random() - 0.5) * 5.2 + Math.sign(outwardVx || 1) * 1.4,
           Math.max(2.4, avgH * 0.7),
           delay,
-          0
+          0,
+          rect.id,
+          cap.effectiveZ
         );
 
         // 厚雪段额外剥落 1 枚伴随小碎雪团，丰富尺度层次
@@ -1462,7 +1616,9 @@ export class SnowPhysicsSystem {
             (Math.random() - 0.5) * 7.8,
             Math.max(1.2, avgH * 0.24),
             delay * 0.5,
-            1
+            1,
+            rect.id,
+            cap.effectiveZ
           );
         }
       }
@@ -1528,6 +1684,8 @@ export class SnowPhysicsSystem {
           spin: (Math.random() - 0.5) * 7.8,
           life: 0,
           maxLife: 1.6 + Math.random() * 0.6,
+          sourceWindowId: rect.id,
+          sourceZ: cap.effectiveZ,
         });
       }
       const clearW = this.getWindowCaptionClearWidth(rect);
@@ -1547,6 +1705,8 @@ export class SnowPhysicsSystem {
           spin: (Math.random() - 0.5) * 8.2,
           life: 0,
           maxLife: 1.4 + Math.random() * 0.5,
+          sourceWindowId: rect.id,
+          sourceZ: cap.effectiveZ,
         });
       }
       if (droppedCount > 0) {
@@ -1562,8 +1722,16 @@ export class SnowPhysicsSystem {
   public depositOnCap(obstacleId: string, hitX: number, amount: number, allowOverflow = false): boolean {
     const cap = this.caps.get(obstacleId);
     if (!cap) return false;
-    const isWindow = cap.rect.kind === 'window';
+    const isWindow = isWindowObstacle(cap.rect);
     const maxCap = isWindow ? this.maxWindowCapHeight : this.maxIconCapHeight;
+
+    // 被更上层软件窗口压住的顶边区域严格禁止沉积积雪
+    if (
+      isWindow &&
+      isPointOccludedByUpperWindow(hitX, cap.rect.y, obstacleId, this.activeObstacles)
+    ) {
+      return false;
+    }
 
     const localX = hitX - cap.rect.x;
     const idx = Math.floor(localX / this.slotWidth);
@@ -1590,6 +1758,13 @@ export class SnowPhysicsSystem {
     for (let k = -2; k <= 2; k++) {
       const target = idx + k;
       if (target < 0 || target >= cap.slots.length) continue;
+      const targetWorldX = cap.rect.x + (target + 0.5) * this.slotWidth;
+      if (
+        isWindow &&
+        isPointOccludedByUpperWindow(targetWorldX, cap.rect.y, obstacleId, this.activeObstacles)
+      ) {
+        continue;
+      }
       const targetTaper = isWindow
         ? this.getCaptionSafeTaperFactor(cap.rect, cap.rect.x + target * this.slotWidth)
         : 1;
@@ -1620,6 +1795,12 @@ export class SnowPhysicsSystem {
     let swept = 0;
     for (const cap of this.caps.values()) {
       const { rect, slots } = cap;
+      if (
+        isWindowObstacle(rect) &&
+        isPointOccludedByUpperWindow(mouseX, mouseY, rect.id, this.activeObstacles)
+      ) {
+        continue;
+      }
       if (
         mouseX >= rect.x - 16 &&
         mouseX <= rect.x + rect.width + 16 &&
@@ -1784,7 +1965,7 @@ export class SnowPhysicsSystem {
       }
 
       // 0b. 窗口冰凌自然慢生长（40~60 秒完整长成）+ 严格清后冷却期（22 秒内严格为 0）+ 长冰凌周期滴水
-      const isWin = cap.rect.kind === 'window';
+      const isWin = isWindowObstacle(cap.rect);
       if (cap.icicleCooldown > 0) {
         cap.icicleCooldown = Math.max(0, cap.icicleCooldown - safeDt);
         cap.icicleGrowth = 0;
@@ -1808,6 +1989,9 @@ export class SnowPhysicsSystem {
               if (!ic.intact) continue;
               const wx = cap.rect.x + ic.offset;
               if (wx >= maxAllowedX) continue;
+              if (isPointOccludedByUpperWindow(wx, baseY, cap.rect.id, this.activeObstacles)) {
+                continue;
+              }
               const effLen = ic.len * cap.icicleGrowth;
               if (effLen < 21) continue;
               ic.dripCooldown -= safeDt;
@@ -1822,6 +2006,8 @@ export class SnowPhysicsSystem {
                     r: 1.65 + Math.random() * 0.55,
                     life: 0,
                     maxLife: 2.2,
+                    sourceWindowId: cap.rect.id,
+                    sourceZ: cap.effectiveZ,
                   });
                 }
               }
@@ -1848,6 +2034,30 @@ export class SnowPhysicsSystem {
 
     // 1c. 更新窗口雪坡上正在弹跳翻滚的着陆雪粒（RollingGrain）
     this.updateRollingGrains(safeDt, windVx);
+
+    // 预构建按 Z-order 从顶到底排列的软件窗口 cap 列表（顶层窗优先承接落雪与碰撞，随后再检图标）
+    const topToBottomWindowCaps: ObstacleSnowCap[] = [];
+    const orderedCollisionCaps: ObstacleSnowCap[] = [];
+    if (this.caps.size > 0) {
+      const sortedWindows = sortWindowsBackToFront(this.activeObstacles);
+      const seenOrdered = new Set<string>();
+      for (let wi = sortedWindows.length - 1; wi >= 0; wi--) {
+        const cap = this.caps.get(sortedWindows[wi].id);
+        if (cap) {
+          topToBottomWindowCaps.push(cap);
+          orderedCollisionCaps.push(cap);
+          seenOrdered.add(cap.rect.id);
+        }
+      }
+      for (const cap of this.caps.values()) {
+        if (!seenOrdered.has(cap.rect.id)) {
+          if (isWindowObstacle(cap.rect)) {
+            topToBottomWindowCaps.push(cap);
+          }
+          orderedCollisionCaps.push(cap);
+        }
+      }
+    }
 
     // 2. 更新三层雪花物理（含窗口空气动力学绕流场 + 着陆微溅射与顺坡翻滚 + 自然侧边霜晶）
     for (let i = this.flakes.length - 1; i >= 0; i--) {
@@ -1884,10 +2094,10 @@ export class SnowPhysicsSystem {
       }
 
       // 2b. 软件窗口空气动力学软绕流场（在窗口外围 16px 边界层内柔顺偏转气流，告别生硬直撞与穿模）
-      if (f.layer >= 1 && this.caps.size > 0) {
-        for (const cap of this.caps.values()) {
+      if (f.layer >= 1 && topToBottomWindowCaps.length > 0) {
+        for (let wi = 0; wi < topToBottomWindowCaps.length; wi++) {
+          const cap = topToBottomWindowCaps[wi];
           const r = cap.rect;
-          if (r.kind !== 'window') continue;
           const pad = 16;
           if (
             f.x < r.x - pad ||
@@ -1895,6 +2105,9 @@ export class SnowPhysicsSystem {
             f.y < r.y - 36 ||
             f.y > r.y + r.height + 10
           ) {
+            continue;
+          }
+          if (isPointOccludedByUpperWindow(f.x, f.y, r.id, this.activeObstacles)) {
             continue;
           }
 
@@ -1939,16 +2152,21 @@ export class SnowPhysicsSystem {
       if (f.x > this.width + 36) f.x = -32;
 
       // 3. 真实软件窗口 / 桌面图标四边物理交互（着陆微溅射 + 弹性滚动 + 迎风角薄霜 + 防穿模）
-      if (f.layer >= 1 && this.caps.size > 0) {
+      if (f.layer >= 1 && orderedCollisionCaps.length > 0) {
         let hitObstacle = false;
-        for (const [id, cap] of this.caps.entries()) {
+        for (let ci = 0; ci < orderedCollisionCaps.length; ci++) {
+          const cap = orderedCollisionCaps[ci];
           const r = cap.rect;
-          const isWin = r.kind === 'window';
+          const id = r.id;
+          const isWin = isWindowObstacle(r);
 
-          // 3A. 顶边动态雪面碰撞（同时兼容贴顶/最大化窗口，且自动避开右端 172px 控制按钮区）
+          // 3A. 顶边动态雪面碰撞（同时兼容贴顶/最大化窗口，且自动避开右端 172px 控制按钮区与上层遮挡窗口）
           if (f.x >= r.x - 4 && f.x <= r.x + r.width + 4) {
             const clearW = isWin ? this.getWindowCaptionClearWidth(r) : 0;
             if (clearW > 0 && f.x >= r.x + r.width - clearW) {
+              continue;
+            }
+            if (isWin && isPointOccludedByUpperWindow(f.x, r.y, id, this.activeObstacles)) {
               continue;
             }
             const slotIdx = Math.max(
@@ -2044,6 +2262,9 @@ export class SnowPhysicsSystem {
             const frostBias = 1.15 - heightFrac * 0.55;
 
             if (prevX <= r.x + 2 && f.x >= r.x - 2) {
+              if (isPointOccludedByUpperWindow(r.x, f.y, id, this.activeObstacles)) {
+                continue;
+              }
               f.x = r.x - 2.6;
               f.vx = -Math.abs(f.vx) * 0.28 - 8;
               f.vy = Math.min(126, f.vy + 18);
@@ -2068,6 +2289,9 @@ export class SnowPhysicsSystem {
               continue;
             }
             if (prevX >= r.x + r.width - 2 && f.x <= r.x + r.width + 2) {
+              if (isPointOccludedByUpperWindow(r.x + r.width, f.y, id, this.activeObstacles)) {
+                continue;
+              }
               f.x = r.x + r.width + 2.6;
               f.vx = Math.abs(f.vx) * 0.28 + 8;
               f.vy = Math.min(126, f.vy + 18);
@@ -2093,6 +2317,9 @@ export class SnowPhysicsSystem {
             }
             // 3C. 窗口主体内部兜底防穿模（温和加速引导至较近外侧，避免雪花穿过窗口正文区）
             if (f.x > r.x + 2 && f.x < r.x + r.width - 2 && f.y > r.y + 4) {
+              if (isPointOccludedByUpperWindow(f.x, f.y, id, this.activeObstacles)) {
+                continue;
+              }
               const distL = f.x - r.x;
               const distR = r.x + r.width - f.x;
               const distTop = f.y - r.y;
@@ -2157,13 +2384,16 @@ export class SnowPhysicsSystem {
       ic.y += ic.vy * safeDt;
       ic.angle += ic.spin * safeDt;
 
-      // 6A. 检测是否撞击下方打开的软件窗口顶面
+      // 6A. 检测是否撞击下方打开的软件窗口顶面（按 Z-order 从顶到底优先命中可见顶层窗口）
       let hitLowerWin = false;
-      if (ic.vy > 40 && this.caps.size > 0) {
-        for (const cap of this.caps.values()) {
+      if (ic.vy > 40 && topToBottomWindowCaps.length > 0) {
+        for (let wi = 0; wi < topToBottomWindowCaps.length; wi++) {
+          const cap = topToBottomWindowCaps[wi];
           const r = cap.rect;
-          if (r.kind !== 'window') continue;
           if (ic.x >= r.x + 2 && ic.x <= r.x + r.width - 2) {
+            if (isPointOccludedByUpperWindow(ic.x, r.y, r.id, this.activeObstacles)) {
+              continue;
+            }
             const slotIdx = Math.max(
               0,
               Math.min(cap.slots.length - 1, Math.floor((ic.x - r.x) / this.slotWidth))
@@ -2256,13 +2486,17 @@ export class SnowPhysicsSystem {
         });
       }
 
-      // 7A. 检测是否砸中下方另一个打开的软件窗口顶面（级联砸落 + 冲击飞溅！）
+      // 7A. 检测是否砸中下方另一个打开的软件窗口顶面（按 Z-order 从顶到底优先命中可见顶层窗口，级联砸落 + 冲击飞溅！）
       let landedOnLowerWin = false;
-      if (c.vy > 25 && this.caps.size > 0) {
-        for (const [id, cap] of this.caps.entries()) {
+      if (c.vy > 25 && topToBottomWindowCaps.length > 0) {
+        for (let wi = 0; wi < topToBottomWindowCaps.length; wi++) {
+          const cap = topToBottomWindowCaps[wi];
           const r = cap.rect;
-          if (r.kind !== 'window') continue;
+          const id = r.id;
           if (c.x >= r.x + 2 && c.x <= r.x + r.width - 2) {
+            if (isPointOccludedByUpperWindow(c.x, r.y, id, this.activeObstacles)) {
+              continue;
+            }
             const slotIdx = Math.max(
               0,
               Math.min(cap.slots.length - 1, Math.floor((c.x - r.x) / this.slotWidth))
@@ -2291,7 +2525,9 @@ export class SnowPhysicsSystem {
                   side * (4 + Math.random() * 4),
                   1.4,
                   0,
-                  1
+                  1,
+                  id,
+                  cap.effectiveZ
                 );
               }
               this.fallingChunks.splice(i, 1);
@@ -2333,6 +2569,13 @@ export class SnowPhysicsSystem {
 
       g.life += dt;
       const r = cap.rect;
+      if (
+        isWindowObstacle(r) &&
+        isPointOccludedByUpperWindow(r.x + g.localX, r.y, g.obstacleId, this.activeObstacles)
+      ) {
+        this.rollingGrains.splice(i, 1);
+        continue;
+      }
       const slotIdx = Math.max(0, Math.min(cap.slots.length - 1, Math.floor(g.localX / this.slotWidth)));
       const hL = cap.slots[Math.max(0, slotIdx - 1)];
       const hR = cap.slots[Math.min(cap.slots.length - 1, slotIdx + 1)];
@@ -2400,7 +2643,7 @@ export class SnowPhysicsSystem {
       const slots = cap.slots;
       const len = slots.length;
       if (len < 4) continue;
-      const isWin = cap.rect.kind === 'window';
+      const isWin = isWindowObstacle(cap.rect);
 
       const forward = (cap.relaxParity & 1) === 0;
       cap.relaxParity = (cap.relaxParity + 1) & 1;
@@ -2437,6 +2680,9 @@ export class SnowPhysicsSystem {
         this.applyCaptionSafeTaperToSlots(cap.rect, slots);
       }
 
+      // 被更上层窗口覆盖的槽位与侧霜禁止因风吹或休止角滑坡渗入积雪
+      this.clearOccludedCapRegions(cap, this.activeObstacles);
+
       // 侧边迎风薄霜极其缓慢自然升华，保持纤薄轻盈不结硬壳
       const sublimate = 0.035 * dt;
       for (let ei = 0; ei < cap.leftEdgeFrost.length; ei++) {
@@ -2468,7 +2714,9 @@ export class SnowPhysicsSystem {
             -2.8,
             3.3,
             0,
-            0
+            0,
+            cap.rect.id,
+            cap.effectiveZ
           );
           this.spawnSnowBurst(cap.rect.x - 2, cap.rect.y - leftEdgeH * 0.3, 4, -22, -16);
         } else if (rightEdgeH > 12.2) {
@@ -2485,7 +2733,9 @@ export class SnowPhysicsSystem {
             2.8,
             3.3,
             0,
-            0
+            0,
+            cap.rect.id,
+            cap.effectiveZ
           );
           this.spawnSnowBurst(cap.rect.x + cap.rect.width + 2, cap.rect.y - rightEdgeH * 0.3, 4, 22, -16);
         }
@@ -2775,11 +3025,23 @@ export class SnowPhysicsSystem {
     const t = timeSec ?? this.lastRenderTimeSec;
     ctx.save();
 
-    // 1. 仅绘制软件窗口的雪檐、侧霜与顶/底晶莹冰凌
+    // 1. 按 Z-order 画家算法从底到顶绘制所有软件窗口的雪檐、侧霜与顶/底晶莹冰凌，并用 evenodd 裁剪精确挖空更上层窗口
+    const sortedWindows = sortWindowsBackToFront(this.activeObstacles);
+    const renderedIds = new Set<string>();
+    for (let i = 0; i < sortedWindows.length; i++) {
+      const win = sortedWindows[i];
+      const cap = this.caps.get(win.id);
+      if (!cap || !isWindowObstacle(cap.rect)) continue;
+      renderedIds.add(win.id);
+      withWindowOcclusionClip(ctx, this.width, this.height, win.id, this.activeObstacles, () => {
+        this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
+      });
+    }
     for (const cap of this.caps.values()) {
-      const isWindow = cap.rect.kind === 'window';
-      if (!isWindow) continue;
-      this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
+      if (!isWindowObstacle(cap.rect) || renderedIds.has(cap.rect.id)) continue;
+      withWindowOcclusionClip(ctx, this.width, this.height, cap.rect.id, this.activeObstacles, () => {
+        this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
+      });
     }
 
     // 2. 窗口雪坡上的弹性滚动雪粒
@@ -2807,13 +3069,31 @@ export class SnowPhysicsSystem {
     const t = timeSec ?? this.lastRenderTimeSec;
     ctx.save();
 
+    // 1. 先绘制桌面文件图标顶部积雪（位于桌面最底层）
     for (const cap of this.caps.values()) {
-      const isWindow = cap.rect.kind === 'window';
-      if (skipWindowOverlays && isWindow) continue;
+      if (isWindowObstacle(cap.rect)) continue;
       this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
     }
 
+    // 2. 再按 Z-order 画家算法从底到顶绘制软件窗口，并对每窗包裹上层软件窗口 evenodd 反向裁剪防穿模
     if (!skipWindowOverlays) {
+      const sortedWindows = sortWindowsBackToFront(this.activeObstacles);
+      const renderedIds = new Set<string>();
+      for (let i = 0; i < sortedWindows.length; i++) {
+        const win = sortedWindows[i];
+        const cap = this.caps.get(win.id);
+        if (!cap || !isWindowObstacle(cap.rect)) continue;
+        renderedIds.add(win.id);
+        withWindowOcclusionClip(ctx, this.width, this.height, win.id, this.activeObstacles, () => {
+          this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
+        });
+      }
+      for (const cap of this.caps.values()) {
+        if (!isWindowObstacle(cap.rect) || renderedIds.has(cap.rect.id)) continue;
+        withWindowOcclusionClip(ctx, this.width, this.height, cap.rect.id, this.activeObstacles, () => {
+          this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
+        });
+      }
       this.renderRollingGrains(ctx, false);
     }
 
@@ -2827,13 +3107,17 @@ export class SnowPhysicsSystem {
       const g = this.rollingGrains[i];
       const cap = this.caps.get(g.obstacleId);
       if (!cap) continue;
-      if (windowsOnly && cap.rect.kind !== 'window') continue;
+      const isWin = isWindowObstacle(cap.rect);
+      if (windowsOnly && !isWin) continue;
       const slotIdx = Math.max(
         0,
         Math.min(cap.slots.length - 1, Math.floor(g.localX / this.slotWidth))
       );
       const wx = cap.rect.x + g.localX;
       const wy = cap.rect.y - cap.slots[slotIdx] - g.offsetY - g.r * 0.5;
+      if (isWin && isPointOccludedByUpperWindow(wx, wy, g.obstacleId, this.activeObstacles, g.r)) {
+        continue;
+      }
       ctx.globalAlpha = 0.94;
       ctx.fillStyle = '#ffffff';
       ctx.beginPath();
@@ -2851,7 +3135,7 @@ export class SnowPhysicsSystem {
     t: number
   ): void {
     const { rect, slots, topIcicles, bottomIcicles, icicleGrowth, icicleCooldown, seedPhase } = cap;
-    const isWindow = rect.kind === 'window';
+    const isWindow = isWindowObstacle(rect);
     const isMaximizedWin =
       isWindow &&
       (Boolean((rect as ObstacleRect & { isMaximized?: boolean }).isMaximized) ||
@@ -2905,6 +3189,7 @@ export class SnowPhysicsSystem {
         if (!ic.intact) continue;
         const ix = rect.x + ic.offset;
         const iy = rect.y + rect.height - 1;
+        if (isPointOccludedByUpperWindow(ix, iy, rect.id, this.activeObstacles)) continue;
         const len = ic.len * scale;
         const w = ic.width * (0.45 + 0.55 * scale);
         const dripProgress = len >= 21 && ic.dripCooldown < 0.75 ? 1 - ic.dripCooldown / 0.75 : 0;
@@ -2979,6 +3264,9 @@ export class SnowPhysicsSystem {
         const taper = captionClearWidth > 0 ? this.getCaptionSafeTaperFactor(rect, ix) : 1;
         if (taper <= 0.12) continue;
         const iy = isTopDocked ? topAnchorY + 5.5 * taper : rect.y + (isWindow ? 3.0 : 1.5) + liftY * 0.25;
+        if (isWindow && isPointOccludedByUpperWindow(ix, iy, rect.id, this.activeObstacles)) {
+          continue;
+        }
         const len = ic.len * scale * maxLenMul * taper;
         if (len < 3.5) continue;
         const w = ic.width * (0.45 + 0.55 * scale) * (0.55 + 0.45 * taper);
@@ -3397,50 +3685,72 @@ export class SnowPhysicsSystem {
     ctx.globalAlpha = 1;
   }
 
-  /** 绘制窗口掉落的多切面折断冰凌、撞击碎裂冰屑、冰尖滴落水珠与多尺度不规则雪块 */
+  /** 绘制窗口掉落的多切面折断冰凌、撞击碎裂冰屑、冰尖滴落水珠与多尺度不规则雪块（自动对更上层窗口挖空防穿模） */
   private renderWindowFallingDebris(ctx: CanvasRenderingContext2D): void {
+    const drawWithDebrisOcclusion = (
+      x: number,
+      y: number,
+      rx: number,
+      ry: number,
+      sourceWindowId: string | undefined,
+      sourceZ: number | undefined,
+      drawFn: () => void
+    ) => {
+      const occluders = this.getDebrisOccluders(sourceWindowId, sourceZ);
+      if (occluders.length > 0 && this.overlapsAnyOccluder(x, y, rx, ry, occluders)) {
+        withUpperWindowsClip(ctx, this.width, this.height, occluders, drawFn);
+      } else {
+        drawFn();
+      }
+    };
+
     // 1. 冰尖滴落的晶莹小水珠
     for (let i = 0; i < this.icicleDrops.length; i++) {
       const dr = this.icicleDrops[i];
-      ctx.save();
-      ctx.globalAlpha = 0.9;
-      const g = ctx.createRadialGradient(dr.x - 0.5, dr.y - 0.5, 0.2, dr.x, dr.y, dr.r * 1.4);
-      g.addColorStop(0, '#ffffff');
-      g.addColorStop(0.55, '#bde6ff');
-      g.addColorStop(1, 'rgba(110, 182, 236, 0.2)');
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.ellipse(dr.x, dr.y, dr.r * 0.85, dr.r * 1.35, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      drawWithDebrisOcclusion(dr.x, dr.y, dr.r * 1.5, dr.r * 1.6, dr.sourceWindowId, dr.sourceZ, () => {
+        ctx.save();
+        ctx.globalAlpha = 0.9;
+        const g = ctx.createRadialGradient(dr.x - 0.5, dr.y - 0.5, 0.2, dr.x, dr.y, dr.r * 1.4);
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.55, '#bde6ff');
+        g.addColorStop(1, 'rgba(110, 182, 236, 0.2)');
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.ellipse(dr.x, dr.y, dr.r * 0.85, dr.r * 1.35, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
     }
 
     // 2. 折断旋转下坠的多切面晶莹冰凌
     for (let i = 0; i < this.fallingIcicles.length; i++) {
       const ic = this.fallingIcicles[i];
       const fade = Math.max(0, 1 - ic.life / ic.maxLife);
-      ctx.save();
-      ctx.globalAlpha = fade * 0.94;
-      ctx.translate(ic.x, ic.y);
-      ctx.rotate(ic.angle);
-      const ig = ctx.createLinearGradient(-ic.width, 0, ic.width, ic.len);
-      ig.addColorStop(0, '#f8fdff');
-      ig.addColorStop(0.45, '#bfe6ff');
-      ig.addColorStop(1, '#78bce8');
-      ctx.fillStyle = ig;
-      ctx.beginPath();
-      ctx.moveTo(-ic.width, 0);
-      ctx.lineTo(ic.width, 0);
-      ctx.lineTo(0, ic.len);
-      ctx.closePath();
-      ctx.fill();
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.moveTo(-ic.width * 0.3, 1);
-      ctx.lineTo(0, ic.len * 0.84);
-      ctx.stroke();
-      ctx.restore();
+      const bound = Math.max(ic.len, ic.width) + 2;
+      drawWithDebrisOcclusion(ic.x, ic.y, bound, bound, ic.sourceWindowId, ic.sourceZ, () => {
+        ctx.save();
+        ctx.globalAlpha = fade * 0.94;
+        ctx.translate(ic.x, ic.y);
+        ctx.rotate(ic.angle);
+        const ig = ctx.createLinearGradient(-ic.width, 0, ic.width, ic.len);
+        ig.addColorStop(0, '#f8fdff');
+        ig.addColorStop(0.45, '#bfe6ff');
+        ig.addColorStop(1, '#78bce8');
+        ctx.fillStyle = ig;
+        ctx.beginPath();
+        ctx.moveTo(-ic.width, 0);
+        ctx.lineTo(ic.width, 0);
+        ctx.lineTo(0, ic.len);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(-ic.width * 0.3, 1);
+        ctx.lineTo(0, ic.len * 0.84);
+        ctx.stroke();
+        ctx.restore();
+      });
     }
 
     // 3. 撞击下层窗口或地面飞溅的多面体晶莹冰屑
@@ -3469,37 +3779,40 @@ export class SnowPhysicsSystem {
     for (let i = 0; i < this.fallingChunks.length; i++) {
       const c = this.fallingChunks[i];
       if (c.releaseDelay > 0) continue;
-      ctx.save();
-      ctx.translate(c.x, c.y);
-      ctx.rotate(c.angle);
-      ctx.shadowColor = 'rgba(24, 54, 96, 0.22)';
-      ctx.shadowBlur = 5.5;
+      const bound = Math.max(c.w, c.h) * 0.75 + 4;
+      drawWithDebrisOcclusion(c.x, c.y, bound, bound, c.sourceWindowId, c.sourceZ, () => {
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(c.angle);
+        ctx.shadowColor = 'rgba(24, 54, 96, 0.22)';
+        ctx.shadowBlur = 5.5;
 
-      const g = ctx.createLinearGradient(0, -c.h * 0.6, 0, c.h * 0.6);
-      g.addColorStop(0, '#ffffff');
-      g.addColorStop(0.58, '#f2f8ff');
-      g.addColorStop(1, '#c3ddf6');
-      ctx.fillStyle = g;
+        const g = ctx.createLinearGradient(0, -c.h * 0.6, 0, c.h * 0.6);
+        g.addColorStop(0, '#ffffff');
+        g.addColorStop(0.58, '#f2f8ff');
+        g.addColorStop(1, '#c3ddf6');
+        ctx.fillStyle = g;
 
-      const rx = c.w * 0.48;
-      const ry = c.h * 0.48;
-      const j1 = Math.sin(c.seed) * rx * 0.28;
-      const j2 = Math.cos(c.seed * 1.7) * ry * 0.24;
-      ctx.beginPath();
-      ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
-      ctx.ellipse(-rx * 0.45, j2 * 0.5, rx * 0.54, ry * 0.72, -0.2, 0, Math.PI * 2);
-      ctx.ellipse(rx * 0.44, -j2 * 0.45, rx * 0.52, ry * 0.68, 0.22, 0, Math.PI * 2);
-      if (c.w > 14) {
-        ctx.ellipse(j1 * 0.4, -ry * 0.34, rx * 0.45, ry * 0.58, 0.1, 0, Math.PI * 2);
-      }
-      ctx.fill();
+        const rx = c.w * 0.48;
+        const ry = c.h * 0.48;
+        const j1 = Math.sin(c.seed) * rx * 0.28;
+        const j2 = Math.cos(c.seed * 1.7) * ry * 0.24;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+        ctx.ellipse(-rx * 0.45, j2 * 0.5, rx * 0.54, ry * 0.72, -0.2, 0, Math.PI * 2);
+        ctx.ellipse(rx * 0.44, -j2 * 0.45, rx * 0.52, ry * 0.68, 0.22, 0, Math.PI * 2);
+        if (c.w > 14) {
+          ctx.ellipse(j1 * 0.4, -ry * 0.34, rx * 0.45, ry * 0.58, 0.1, 0, Math.PI * 2);
+        }
+        ctx.fill();
 
-      ctx.shadowBlur = 0;
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.76)';
-      ctx.beginPath();
-      ctx.ellipse(-rx * 0.12, -ry * 0.28, rx * 0.46, ry * 0.26, -0.1, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+        ctx.shadowBlur = 0;
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.76)';
+        ctx.beginPath();
+        ctx.ellipse(-rx * 0.12, -ry * 0.28, rx * 0.46, ry * 0.26, -0.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
     }
   }
 

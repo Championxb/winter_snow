@@ -16,13 +16,17 @@ internal static class Win32Interop
     public const int GWL_EXSTYLE = -20;
     public const long WS_CHILD = 0x40000000L;
     public const long WS_POPUP = 0x80000000L;
+    public const long WS_BORDER = 0x00800000L;
+    public const long WS_DLGFRAME = 0x00400000L;
     public const long WS_CAPTION = 0x00C00000L;
     public const long WS_THICKFRAME = 0x00040000L;
+    public const long WS_EX_TOPMOST = 0x00000008L;
     public const long WS_EX_TOOLWINDOW = 0x00000080L;
     public const long WS_EX_NOACTIVATE = 0x08000000L;
     public const long WS_EX_LAYERED = 0x00080000L;
     public const long WS_EX_TRANSPARENT = 0x00000020L;
     public const uint LWA_ALPHA = 0x02;
+    public const uint GW_OWNER = 4;
     public const int VK_LBUTTON = 0x01;
 
     public const uint SWP_NOSIZE = 0x0001;
@@ -78,10 +82,12 @@ internal static class Win32Interop
     public const int WM_RBUTTONUP = 0x0205;
     public const uint GA_ROOT = 2;
 
-    // WinEvent 窗口移动/缩放/前景切换事件常量（用于 60Hz+ 零延迟窗口位置追踪）
+    // WinEvent 窗口移动/缩放/前景切换/弹窗事件常量（用于 60Hz+ 零延迟窗口位置与 Z-order 追踪）
     public const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
     public const uint EVENT_SYSTEM_MOVESIZESTART = 0x000A;
     public const uint EVENT_SYSTEM_MOVESIZEEND = 0x000B;
+    public const uint EVENT_SYSTEM_DIALOGSTART = 0x0010;
+    public const uint EVENT_SYSTEM_DIALOGEND = 0x0011;
     public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
     public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
     public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
@@ -265,6 +271,12 @@ internal static class Win32Interop
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetParent(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [DllImport("user32.dll")]
+    public static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint pcrKey, out byte pbAlpha, out uint pdwFlags);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();

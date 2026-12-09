@@ -20,6 +20,8 @@ export interface GiftImpactEvent {
 export interface GiftImpactResult {
   hitObject: boolean;
   objectLabel?: string;
+  /** 为 true 时表示物体保留不消失（如圣诞树），礼盒从其上方/侧边弹性弹开落至旁侧雪地 */
+  bounceOff?: boolean;
 }
 
 /** 点击礼盒开盲盒后建议生成的实体可互动圣诞物品类型 */
@@ -48,6 +50,7 @@ export interface GiftDebugState {
   settleTimer: number;
   alpha: number;
   hitObject: boolean;
+  treeBounced: boolean;
 }
 
 type SleighAudioExt = SoundEngine & {
@@ -173,9 +176,11 @@ interface FallingGift {
   squashY: number;
   squashVel: number;
   windowBounceCooldown: number;
+  crownProbeSent: boolean;
   midGroundProbeSent: boolean;
   groundImpactSent: boolean;
   hitObject: boolean;
+  treeBounced: boolean;
   sparkleAccum: number;
 }
 
@@ -357,6 +362,7 @@ export class FireworksAndSleigh {
       settleTimer: g.settleTimer,
       alpha: g.alpha,
       hitObject: g.hitObject,
+      treeBounced: g.treeBounced,
     }));
   }
 
@@ -468,9 +474,11 @@ export class FireworksAndSleigh {
       squashY: 1,
       squashVel: 0,
       windowBounceCooldown: 0,
+      crownProbeSent: false,
       midGroundProbeSent: false,
       groundImpactSent: false,
       hitObject: false,
+      treeBounced: false,
       sparkleAccum: 0,
     });
 
@@ -750,6 +758,44 @@ export class FireworksAndSleigh {
     } else if (typeof heightmap.deposit === 'function') {
       heightmap.deposit(x, amount);
     }
+  }
+
+  /**
+   * 礼盒砸中保留不消失的弹性物体（如圣诞树）时的轻快侧向弹跳反馈：
+   * - 反转并减弱 vy 向上微弹，附带朝空旷侧的水平速度与俏皮旋转，标记 treeBounced 防止重复卡顿；
+   * - 爆出柔和金色星屑与细雪花微粒、播清脆礼盒铃音，随后稳稳落在圣诞树旁雪地成为可点击礼盒！
+   */
+  private triggerTreeBounceOff(
+    gift: FallingGift,
+    impactX: number,
+    impactY: number,
+    impactVx: number,
+    impactVy: number,
+    sound: SoundEngine
+  ): void {
+    gift.treeBounced = true;
+    gift.hitObject = true;
+    gift.crownProbeSent = true;
+    gift.midGroundProbeSent = true;
+    gift.groundImpactSent = true;
+    gift.bounces = 0;
+
+    // 根据入射水平速度与屏幕边缘留白选择清晰的侧向弹开方向
+    let bounceDir = Math.abs(impactVx) >= 22 ? Math.sign(impactVx) : Math.random() > 0.5 ? 1 : -1;
+    if (impactX < 130) bounceDir = 1;
+    else if (impactX > this.width - 130) bounceDir = -1;
+
+    gift.vy = -Math.max(138, Math.min(220, Math.abs(impactVy) * 0.48));
+    gift.vx = bounceDir * Math.max(118, Math.min(205, Math.abs(impactVx) * 0.82 + 98));
+    gift.spin = bounceDir * (4.8 + Math.random() * 4.2);
+    gift.squashY = 0.72;
+    gift.squashVel = 4.0;
+
+    // 柔和金色星屑 + 细腻松枝雪花微粒 + 暖金轻环 + 礼盒叮当音（零画布文字）
+    this.spawnGiftSplash(impactX, impactY, '#ffd166', 16, false);
+    this.spawnGiftSplash(impactX, impactY - 4, '#ffffff', 8, false);
+    this.spawnImpactWave(impactX, impactY, 40, '#ffe082', true);
+    sound.playGiftChime();
   }
 
   /** 礼盒砸中场景物体（窗顶或地面物体）时的绚丽礼花 + 雪雾冲击波 + 音效反馈（零画布文字） */
@@ -1049,7 +1095,11 @@ export class FireworksAndSleigh {
           });
 
           if (winRes && winRes.hitObject) {
-            this.triggerObjectImpactCelebration(g, g.x, winTop, sound, winRes.objectLabel);
+            if (winRes.bounceOff) {
+              this.triggerTreeBounceOff(g, g.x, winTop, impactVx, impactVy, sound);
+            } else {
+              this.triggerObjectImpactCelebration(g, g.x, winTop, sound, winRes.objectLabel);
+            }
           } else if (typeof extSound.playGiftImpact === 'function') {
             extSound.playGiftImpact();
           } else {
@@ -1062,8 +1112,51 @@ export class FireworksAndSleigh {
       }
       if (bouncedOnWindow) continue;
 
+      // 碰撞检测 2-0：下落穿过圣诞树冠中上层（约雪面上方 135px）时探测树冠弹性弹开，避免礼盒穿树而过
+      if (
+        !g.crownProbeSent &&
+        !g.treeBounced &&
+        !g.hitObject &&
+        g.vy > 60 &&
+        g.y + g.radius >= groundSurfaceY - 135 &&
+        g.y + g.radius < groundSurfaceY - 42
+      ) {
+        g.crownProbeSent = true;
+        const crownRes = onGiftImpact?.({
+          giftId: g.id,
+          x: g.x,
+          y: g.y,
+          vx: g.vx,
+          vy: g.vy,
+          radius: g.radius + 4,
+          surface: 'ground',
+        });
+        if (crownRes && crownRes.hitObject) {
+          if (crownRes.bounceOff) {
+            this.triggerTreeBounceOff(g, g.x, g.y, g.vx, g.vy, sound);
+          } else {
+            g.groundImpactSent = true;
+            this.triggerObjectImpactCelebration(g, g.x, g.y, sound, crownRes.objectLabel);
+            g.vy = -Math.max(105, Math.min(175, Math.abs(g.vy) * 0.38));
+            g.vx = g.vx * 0.52 + (Math.random() - 0.5) * 48;
+            g.spin = (Math.random() - 0.5) * 6.5;
+            g.squashY = 0.70;
+            g.squashVel = 4.2;
+            g.bounces = Math.max(g.bounces, 1);
+          }
+          continue;
+        }
+      }
+
       // 碰撞检测 2a：高速下落进入地面物体高度区（约雪面上方 36px）时提前探测高个雪人/圣诞树/伙伴碰撞
-      if (!g.midGroundProbeSent && !g.hitObject && g.vy > 75 && g.y + g.radius >= groundSurfaceY - 36 && g.y + g.radius < groundSurfaceY - 2) {
+      if (
+        !g.midGroundProbeSent &&
+        !g.treeBounced &&
+        !g.hitObject &&
+        g.vy > 75 &&
+        g.y + g.radius >= groundSurfaceY - 36 &&
+        g.y + g.radius < groundSurfaceY - 2
+      ) {
         g.midGroundProbeSent = true;
         const midRes = onGiftImpact?.({
           giftId: g.id,
@@ -1075,15 +1168,19 @@ export class FireworksAndSleigh {
           surface: 'ground',
         });
         if (midRes && midRes.hitObject) {
-          g.groundImpactSent = true;
-          this.triggerObjectImpactCelebration(g, g.x, g.y, sound, midRes.objectLabel);
-          // 砸中物体后二次轻弹再落地
-          g.vy = -Math.max(105, Math.min(175, Math.abs(g.vy) * 0.38));
-          g.vx = g.vx * 0.52 + (Math.random() - 0.5) * 48;
-          g.spin = (Math.random() - 0.5) * 6.5;
-          g.squashY = 0.70;
-          g.squashVel = 4.2;
-          g.bounces = Math.max(g.bounces, 1);
+          if (midRes.bounceOff) {
+            this.triggerTreeBounceOff(g, g.x, g.y, g.vx, g.vy, sound);
+          } else {
+            g.groundImpactSent = true;
+            this.triggerObjectImpactCelebration(g, g.x, g.y, sound, midRes.objectLabel);
+            // 砸中物体后二次轻弹再落地
+            g.vy = -Math.max(105, Math.min(175, Math.abs(g.vy) * 0.38));
+            g.vx = g.vx * 0.52 + (Math.random() - 0.5) * 48;
+            g.spin = (Math.random() - 0.5) * 6.5;
+            g.squashY = 0.70;
+            g.squashVel = 4.2;
+            g.bounces = Math.max(g.bounces, 1);
+          }
           continue;
         }
       }
@@ -1095,7 +1192,7 @@ export class FireworksAndSleigh {
         g.y = groundSurfaceY - g.radius;
 
         let justHitGroundObj = false;
-        if (!g.groundImpactSent) {
+        if (!g.groundImpactSent && !g.treeBounced) {
           g.groundImpactSent = true;
           const groundRes = onGiftImpact?.({
             giftId: g.id,
@@ -1108,13 +1205,17 @@ export class FireworksAndSleigh {
           });
           if (groundRes && groundRes.hitObject) {
             justHitGroundObj = true;
-            this.triggerObjectImpactCelebration(g, g.x, groundSurfaceY, sound, groundRes.objectLabel);
-            g.vy = -Math.max(110, Math.min(165, Math.abs(impactVy) * 0.4));
-            g.vx = g.vx * 0.48 + (Math.random() - 0.5) * 40;
-            g.spin = (Math.random() - 0.5) * 5.2;
-            g.squashY = 0.72;
-            g.squashVel = 3.8;
-            g.bounces = 1;
+            if (groundRes.bounceOff) {
+              this.triggerTreeBounceOff(g, g.x, groundSurfaceY, impactVx, impactVy, sound);
+            } else {
+              this.triggerObjectImpactCelebration(g, g.x, groundSurfaceY, sound, groundRes.objectLabel);
+              g.vy = -Math.max(110, Math.min(165, Math.abs(impactVy) * 0.4));
+              g.vx = g.vx * 0.48 + (Math.random() - 0.5) * 40;
+              g.spin = (Math.random() - 0.5) * 5.2;
+              g.squashY = 0.72;
+              g.squashVel = 3.8;
+              g.bounces = 1;
+            }
           }
         }
 

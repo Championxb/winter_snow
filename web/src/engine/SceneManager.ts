@@ -29,6 +29,7 @@ import { SnowPhysicsSystem } from '../systems/SnowPhysicsSystem';
 import { SnowplowSystem } from '../systems/SnowplowSystem';
 import { StarTrailSystem } from '../systems/StarTrailSystem';
 import { WindowDecorSystem } from '../systems/WindowDecorSystem';
+import { isWindowObstacle, sortWindowsBackToFront } from '../utils/WindowOcclusion';
 import {
   DEFAULT_SETTINGS,
   type CleanupCounts,
@@ -162,6 +163,9 @@ export class SceneManager {
 
   /** 来自 Windows 原生宿主推送的真实桌面图标/软件窗口矩形 */
   private hostObstacles: ObstacleRect[] = [];
+  /** 浏览器预览态按需开启的叠压演示软件窗口（默认空数组，保持初始桌面纯净；支持点选提顶 zIndex 与标题栏拖拽） */
+  private previewMockWindows: ObstacleRect[] = [];
+  private draggingPreviewWin: { id: string; offsetX: number; offsetY: number } | null = null;
   /** Windows 任务栏工作区安全留白（避免底雪与控制胶囊被遮挡） */
   private workAreaInsets: WorkAreaInsets = { top: 0, right: 0, bottom: 0, left: 0 };
 
@@ -2043,27 +2047,221 @@ export class SceneManager {
     return false;
   }
 
+  /** 真实原生 WebView2 宿主判定（区分 Windows WebView2 与普通浏览器预览/自动化验图态） */
+  private isNativeWebViewHost(): boolean {
+    return typeof window !== 'undefined' && Boolean(window.chrome?.webview);
+  }
+
   private getEffectiveObstacles(): ObstacleRect[] {
     const list: ObstacleRect[] = [];
     for (const obs of this.hostObstacles) {
       if (obs.kind === 'icon' && this.settings.iconSnowEnabled) {
         list.push(obs);
-      } else if (obs.kind === 'window' && this.settings.windowSnowEnabled) {
+      } else if (isWindowObstacle(obs) && this.settings.windowSnowEnabled) {
         list.push(obs);
       }
+    }
+    if (!this.isNativeWebViewHost() && this.settings.windowSnowEnabled && this.previewMockWindows.length > 0) {
+      list.push(...this.previewMockWindows);
     }
     return list;
   }
 
-  /** 获取可供圣诞伙伴栖息行走的全部软件窗口矩形（即使关闭窗顶积雪，只要伙伴开启依然追踪窗口！） */
+  /** 获取可供圣诞伙伴栖息行走与遮挡裁剪的全部软件窗口矩形（保留精确 zIndex；即使关闭窗雪依然追踪窗口！） */
   private getCompanionObstacles(): ObstacleRect[] {
     const list: ObstacleRect[] = [];
     for (const obs of this.hostObstacles) {
-      if (obs.kind === 'window') {
+      if (isWindowObstacle(obs)) {
         list.push(obs);
       }
     }
+    if (!this.isNativeWebViewHost() && this.previewMockWindows.length > 0) {
+      list.push(...this.previewMockWindows);
+    }
     return list;
+  }
+
+  /** 浏览器预览/验收辅助：注入自定义叠压模拟窗口（默认不开启，零侵入正常启动；支持点击提顶 zIndex 与拖窗） */
+  public setPreviewMockWindows(windows: ObstacleRect[]): void {
+    if (this.isNativeWebViewHost()) return;
+    this.previewMockWindows = windows.map((w, idx) => ({
+      ...w,
+      kind: 'window',
+      zIndex: typeof w.zIndex === 'number' ? w.zIndex : windows.length - idx,
+    }));
+    this.syncEffectiveObstacles(true);
+    this.refreshControlCenterSnapshot();
+  }
+
+  /** 浏览器预览/验收辅助：一键召唤两个部分叠压的可拖拽模拟软件窗口（底层 zIndex=1、顶层 zIndex=2）验证多窗零穿模 */
+  public spawnStackedPreviewWindows(): ObstacleRect[] {
+    const w = this.width;
+    const h = this.height;
+    const backW = Math.min(440, Math.round(w * 0.34));
+    const backH = Math.min(280, Math.round(h * 0.34));
+    const frontW = Math.min(430, Math.round(w * 0.33));
+    const frontH = Math.min(290, Math.round(h * 0.35));
+    const backX = Math.max(48, Math.round(w * 0.16));
+    const backY = Math.max(96, Math.round(h * 0.22));
+    const frontX = Math.min(w - frontW - 48, backX + Math.round(backW * 0.46));
+    const frontY = Math.max(76, backY - 26);
+
+    const wins: ObstacleRect[] = [
+      {
+        id: 'preview-win-front',
+        x: frontX,
+        y: frontY,
+        width: frontW,
+        height: frontH,
+        kind: 'window',
+        label: 'Code Studio（顶层窗）',
+        zIndex: 2,
+        isForeground: true,
+      },
+      {
+        id: 'preview-win-back',
+        x: backX,
+        y: backY,
+        width: backW,
+        height: backH,
+        kind: 'window',
+        label: 'Winter Notes（底层窗）',
+        zIndex: 1,
+        isForeground: false,
+      },
+    ];
+    this.setPreviewMockWindows(wins);
+    for (const win of wins) {
+      for (let sx = win.x + 12; sx <= win.x + win.width - 12; sx += 8) {
+        this.snow.depositOnCap(win.id, sx, 9);
+      }
+    }
+    return this.previewMockWindows.map((item) => ({ ...item }));
+  }
+
+  public clearPreviewMockWindows(): void {
+    this.draggingPreviewWin = null;
+    this.previewMockWindows = [];
+    this.syncEffectiveObstacles(true);
+    this.refreshControlCenterSnapshot();
+  }
+
+  /** 将指定预览模拟窗口提到最顶层（刷新所有模拟窗的 zIndex 与 isForeground） */
+  private bringPreviewWindowToFront(id: string): void {
+    const idx = this.previewMockWindows.findIndex((w) => w.id === id);
+    if (idx < 0) return;
+    let maxZ = 0;
+    for (const w of this.previewMockWindows) {
+      maxZ = Math.max(maxZ, w.zIndex ?? 0);
+    }
+    const target = this.previewMockWindows[idx];
+    const nextZ = maxZ + 1;
+    this.previewMockWindows = this.previewMockWindows.map((w) => ({
+      ...w,
+      zIndex: w.id === target.id ? nextZ : w.zIndex ?? 1,
+      isForeground: w.id === target.id,
+    }));
+    // 同时把顶层窗排到数组前方，保持与宿主 EnumWindows（顶层在前、zIndex 最大）契约完全一致
+    this.previewMockWindows.sort((a, b) => (b.zIndex ?? 0) - (a.zIndex ?? 0));
+    this.syncEffectiveObstacles(false);
+  }
+
+  /** 浏览器预览态点击/拖动模拟软件窗口（按 zIndex 从顶到底命中，点中自动提顶，点标题栏可丝滑拖动） */
+  private tryPointerDownPreviewWindow(x: number, y: number): boolean {
+    if (this.isNativeWebViewHost() || this.previewMockWindows.length === 0) return false;
+    const topDown = [...sortWindowsBackToFront(this.previewMockWindows)].reverse();
+    for (const win of topDown) {
+      if (x >= win.x && x <= win.x + win.width && y >= win.y && y <= win.y + win.height) {
+        this.bringPreviewWindowToFront(win.id);
+        if (y <= win.y + 36) {
+          this.draggingPreviewWin = {
+            id: win.id,
+            offsetX: x - win.x,
+            offsetY: y - win.y,
+          };
+          this.canvas.style.cursor = 'grabbing';
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private renderPreviewMockWindows(ctx: CanvasRenderingContext2D): void {
+    if (this.isNativeWebViewHost() || this.previewMockWindows.length === 0) return;
+    const ordered = sortWindowsBackToFront(this.previewMockWindows);
+    for (const win of ordered) {
+      ctx.save();
+      const r = 12;
+      ctx.shadowColor = win.isForeground ? 'rgba(4, 10, 24, 0.52)' : 'rgba(4, 10, 24, 0.34)';
+      ctx.shadowBlur = win.isForeground ? 28 : 16;
+      ctx.shadowOffsetY = win.isForeground ? 10 : 6;
+
+      ctx.beginPath();
+      ctx.roundRect(win.x, win.y, win.width, win.height, r);
+      const bodyGrad = ctx.createLinearGradient(win.x, win.y, win.x, win.y + win.height);
+      bodyGrad.addColorStop(0, win.isForeground ? '#1d2638' : '#172030');
+      bodyGrad.addColorStop(1, win.isForeground ? '#131a28' : '#101724');
+      ctx.fillStyle = bodyGrad;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.shadowOffsetY = 0;
+
+      ctx.clip();
+      // 标题栏
+      ctx.fillStyle = win.isForeground ? 'rgba(255, 255, 255, 0.08)' : 'rgba(255, 255, 255, 0.045)';
+      ctx.fillRect(win.x, win.y, win.width, 34);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(win.x, win.y + 34.5);
+      ctx.lineTo(win.x + win.width, win.y + 34.5);
+      ctx.stroke();
+
+      // 标题文字与模拟代码/文档占位行（便于视觉一眼确认顶层窗口内容区绝对零穿模）
+      ctx.fillStyle = win.isForeground ? 'rgba(244, 248, 255, 0.92)' : 'rgba(216, 226, 242, 0.68)';
+      ctx.font = '600 12px "Microsoft YaHei UI", system-ui, sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(win.label ?? 'Application Window', win.x + 14, win.y + 17);
+
+      // 右上角经典 Windows 三按钮（— □ ×）
+      const btnY = win.y + 17;
+      ctx.strokeStyle = 'rgba(232, 240, 255, 0.72)';
+      ctx.lineWidth = 1.3;
+      const closeCx = win.x + win.width - 20;
+      const maxCx = win.x + win.width - 52;
+      const minCx = win.x + win.width - 84;
+      ctx.beginPath();
+      ctx.moveTo(minCx - 5, btnY + 1);
+      ctx.lineTo(minCx + 5, btnY + 1);
+      ctx.strokeRect(maxCx - 4.5, btnY - 4.5, 9, 9);
+      ctx.moveTo(closeCx - 4.5, btnY - 4.5);
+      ctx.lineTo(closeCx + 4.5, btnY + 4.5);
+      ctx.moveTo(closeCx + 4.5, btnY - 4.5);
+      ctx.lineTo(closeCx - 4.5, btnY + 4.5);
+      ctx.stroke();
+
+      // 窗口正文微弱排布条，增强顶层窗口内容可读对比
+      const lineCount = Math.min(7, Math.floor((win.height - 56) / 24));
+      for (let i = 0; i < lineCount; i++) {
+        const ly = win.y + 52 + i * 24;
+        const lw = Math.max(64, (win.width - 56) * (0.42 + ((i * 37) % 52) / 100));
+        ctx.fillStyle = i % 3 === 0 ? 'rgba(136, 198, 255, 0.14)' : 'rgba(255, 255, 255, 0.08)';
+        ctx.beginPath();
+        ctx.roundRect(win.x + 18, ly, lw, 9, 4.5);
+        ctx.fill();
+      }
+      ctx.restore();
+
+      // 外边框高光
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(win.x + 0.5, win.y + 0.5, win.width - 1, win.height - 1, r);
+      ctx.strokeStyle = win.isForeground ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.14)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   private startEntityFollowDrag(drag: NonNullable<SceneManager['activeEntityDrag']>): void {
@@ -2268,7 +2466,7 @@ export class SceneManager {
     // 9. 软件窗口顶雪条（启用窗雪时支持新窗口薄雪立即堆雪人，且避开右上角 180px 控制按钮区！）
     if (this.settings.windowSnowEnabled) {
       for (const obs of obstacles) {
-        if (obs.kind !== 'window') continue;
+        if (!isWindowObstacle(obs)) continue;
         const winSnow = this.snow.getWindowSnowDepth(obs.id);
         const padH = Math.round(Math.max(20, winSnow + 22));
         const usableW = Math.round(obs.width - 180 - 8);
@@ -2299,7 +2497,7 @@ export class SceneManager {
   ): Array<{ x: number; y: number; width: number; height: number }> {
     const forbidden: Array<{ x: number; y: number; width: number; height: number }> = [];
     for (const obs of this.hostObstacles) {
-      if (obs.kind !== 'window') continue;
+      if (!isWindowObstacle(obs)) continue;
       const safeW = Math.min(obs.width, 180);
       const safeH = Math.min(obs.height + 6, 56);
       if (safeW <= 0 || safeH <= 0) continue;
@@ -2554,6 +2752,11 @@ export class SceneManager {
       return;
     }
 
+    // 4b. 浏览器预览态若开启了叠压模拟窗口：点中窗口自动提顶 zIndex，按标题栏可拖动
+    if (this.tryPointerDownPreviewWindow(x, y)) {
+      return;
+    }
+
     // 5. 雪层滚雪球：支持地面雪层（depth>=6px）及软件窗口顶雪（含新窗口薄雪起球 + 避开右上角窗控区）！
     const snowSurfaceHit = this.snowmen.findSnowBuildSurface(
       x,
@@ -2642,6 +2845,18 @@ export class SceneManager {
 
     if (this.trees.isDragging()) {
       this.trees.tryPointerMove(x);
+      return;
+    }
+
+    if (this.draggingPreviewWin && !this.isNativeWebViewHost()) {
+      const target = this.previewMockWindows.find((w) => w.id === this.draggingPreviewWin!.id);
+      if (target) {
+        const nextX = Math.max(0, Math.min(this.width - target.width, Math.round(x - this.draggingPreviewWin.offsetX)));
+        const nextY = Math.max(20, Math.min(this.height - 60, Math.round(y - this.draggingPreviewWin.offsetY)));
+        target.x = nextX;
+        target.y = nextY;
+        this.syncEffectiveObstacles(false);
+      }
       return;
     }
 
@@ -2738,6 +2953,13 @@ export class SceneManager {
 
     if (this.trees.tryPointerUp()) {
       this.scheduleSave();
+      return;
+    }
+
+    if (this.draggingPreviewWin) {
+      this.draggingPreviewWin = null;
+      this.updateCursor();
+      this.syncEffectiveObstacles(true);
       return;
     }
 
@@ -3146,12 +3368,25 @@ export class SceneManager {
     this.refreshControlCenterSnapshot(true);
   }
 
-  /** 雪橇空投物理礼盒砸中地面/窗顶物体时触发：爆出礼花与雪雾、播音效、移除被砸物体并同步面板计数（零文字弹窗） */
+  /** 雪橇空投物理礼盒砸中地面/窗顶物体时触发：砸中圣诞树绝不消失而是弹性摇树弹开礼盒，其余地面物体保持砸散移除（零文字弹窗） */
   private handleGiftImpact(impact: GiftImpactEvent): GiftImpactResult {
     const obstacles = this.getEffectiveObstacles();
     const { x, y, radius } = impact;
 
-    // 1. 手堆活雪人 / 未完成雪球 / 掉落树枝
+    // 1. 优先检测 2D 独立圣诞树：礼物砸到树，树绝不消失！触发弹性摇树 + 树冠雪雾 + 松针摇曳声，礼盒弹开落至树下雪地
+    if (impact.surface === 'ground') {
+      const hitTree = this.trees.findTreeAt(x, y, this.heightmap, radius + 12);
+      if (hitTree) {
+        const impulseDir = Math.abs(impact.vx) > 12 ? Math.sign(impact.vx) : x >= hitTree.cx ? 1 : -1;
+        const bounced = this.trees.bounceTreeById(hitTree.id, impulseDir, this.heightmap, this.sound);
+        if (bounced) {
+          this.snow.spawnSnowBurst(bounced.cx, bounced.midY, 24, impulseDir * 24, -46);
+          return { hitObject: true, objectLabel: '圣诞树', bounceOff: true };
+        }
+      }
+    }
+
+    // 2. 手堆活雪人 / 未完成雪球 / 掉落树枝
     const smHit = this.snowmen.removeAtImpact(
       x,
       y,
@@ -3172,26 +3407,6 @@ export class SceneManager {
       this.syncInteractiveZones();
       this.refreshControlCenterSnapshot(true);
       return { hitObject: true, objectLabel: label };
-    }
-
-    // 2. 独立摆放圣诞树（2D 写实树 / 3D 地形树）
-    if (impact.surface === 'ground') {
-      for (const tree of this.trees.getTrees()) {
-        const g = this.trees.getTreeGeometry(tree.id, this.heightmap);
-        if (!g) continue;
-        const hitX = Math.abs(x - g.cx) <= g.w * 0.45 + radius;
-        const hitY = y >= g.baseY - g.h - radius && y <= g.baseY + 20;
-        if (hitX && hitY && this.trees.removeById(tree.id)) {
-          this.snow.spawnSnowBurst(g.cx, g.baseY - g.h * 0.45, 26, impact.vx * 0.2, -68);
-          this.sound.playTreeRustle(0.85);
-          this.sound.playGiftImpact();
-          this.sound.playSnowShatter(0.7);
-          this.scheduleSave();
-          this.syncInteractiveZones();
-          this.refreshControlCenterSnapshot(true);
-          return { hitObject: true, objectLabel: '圣诞树' };
-        }
-      }
     }
 
     // 3. 落地或触碰范围内的节日挂饰
@@ -3533,7 +3748,7 @@ export class SceneManager {
       this.snow.renderWindowOverlayOnly(ctx, false, this.settings.windowIciclesEnabled, t);
       this.windowDecor.render(ctx, t, obstacles);
       this.snowmen.renderWindowLayer(ctx, obstacles, t, false, this.heightmap);
-      this.companions.renderWindowLayer(ctx, t);
+      this.companions.renderWindowLayer(ctx, t, companionObstacles);
       return;
     }
 
@@ -3577,8 +3792,11 @@ export class SceneManager {
     // L4：极前景色调匹配雪松视差框景 (1.62x~1.66x 哔站级最高层间位移 + 红金微灯 + 随风轻摇！)
     this.background.renderNearParallaxLayer(ctx, t, this.settings, forceTransparent, idleWpOverride);
 
-    // L5：桌面核心互动层 —— 固定路面底雪与双排车辙印
+    // L5：桌面核心互动层 —— 固定路面底雪与双排车辙印（+ 浏览器按需叠压预览窗口外壳，严格按 zIndex 从底到顶绘制）
     this.heightmap.render(ctx, t, this.settings.bottomSnowEnabled, activeDepthCfg?.snowTint, true);
+    if (!this.idlePreviewActive && !this.isNativeWebViewHost() && this.previewMockWindows.length > 0) {
+      this.renderPreviewMockWindows(ctx);
+    }
 
     // L6：真实/模拟软件窗口顶边立体雪檐、晶莹冰凌与物理悬链线圣诞彩条/边角挂饰（若宿主已启置顶伴生透明特效层，则底层跳过软件窗口叠加防重影！）
     const skipWinOverlay = this.hostFxOverlayActive && !forceTransparent;
@@ -3614,12 +3832,13 @@ export class SceneManager {
     );
     this.plow.render(ctx, t);
 
-    // L7b：自主 AI 圣诞伙伴团（双层无重影策略：宿主伴生置顶层激活时主画布只绘底雪层，避免与置顶窗顶层重影）
+    // L7b：自主 AI 圣诞伙伴团（双层无重影策略：宿主伴生置顶层激活时主画布只绘底雪层，非置顶态显式传入最新 companionObstacles 确保 Z-order 零延迟对齐）
     if (!this.idlePreviewActive) {
       if (skipWinOverlay) {
         this.companions.renderGroundLayer(ctx, t);
       } else {
-        this.companions.render(ctx, t);
+        this.companions.renderGroundLayer(ctx, t);
+        this.companions.renderWindowLayer(ctx, t, this.getCompanionObstacles());
       }
     }
 

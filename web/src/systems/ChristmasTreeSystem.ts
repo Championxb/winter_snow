@@ -2064,6 +2064,110 @@ export class ChristmasTreeSystem {
     return null;
   }
 
+  /**
+   * 精准判断碰撞落点 (x, y) 是否命中某棵独立圣诞树的树冠或树身范围（供雪橇礼物盒砸树弹开联动）
+   * 绝不移除或修改圣诞树，优先返回距离落点中心最近的匹配树。
+   */
+  public findTreeAt(
+    x: number,
+    y: number,
+    heightmap: SnowHeightmap,
+    radius = 42
+  ): { id: string; cx: number; baseY: number; topY: number; radiusX: number } | null {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const safeRadius = Number.isFinite(radius) ? Math.max(0, radius) : 42;
+    let best: {
+      id: string;
+      cx: number;
+      baseY: number;
+      topY: number;
+      radiusX: number;
+      distX: number;
+    } | null = null;
+
+    for (let i = this.trees.length - 1; i >= 0; i--) {
+      const rt = this.trees[i];
+      const g = this.getGeometry(rt, heightmap);
+      const topY = g.baseY - g.h - 14;
+      if (y < topY - safeRadius * 0.5 || y > g.baseY + Math.max(20, safeRadius * 0.6)) {
+        continue;
+      }
+      const progress = Math.max(0, Math.min(1, (y - topY) / Math.max(1, g.h + 14)));
+      const crownHalfW = (0.16 + progress * 0.34) * g.w;
+      const hitHalfW = crownHalfW + Math.min(safeRadius, 48);
+      const distX = Math.abs(x - g.cx);
+      if (distX <= hitHalfW) {
+        if (!best || distX < best.distX) {
+          best = {
+            id: rt.data.id,
+            cx: g.cx,
+            baseY: g.baseY,
+            topY,
+            radiusX: g.w * 0.46,
+            distX,
+          };
+        }
+      }
+    }
+
+    if (!best) return null;
+    return {
+      id: best.id,
+      cx: best.cx,
+      baseY: best.baseY,
+      topY: best.topY,
+      radiusX: best.radiusX,
+    };
+  }
+
+  /**
+   * 触发指定圣诞树产生生动可爱的弹性左右晃动与树底礼盒微跳（用于礼物砸中圣诞树：树完好保留绝不消失！）
+   * 同步可选触发松针摇曳声，并返回树冠中点坐标供 SceneManager 撒落树冠雪雾粒子。
+   */
+  public bounceTreeById(
+    id: string,
+    impulseDir: number,
+    heightmap: SnowHeightmap,
+    sound?: SoundEngine
+  ): { cx: number; midY: number; baseY: number; width: number } | null {
+    const rt = this.trees.find((t) => t.data.id === id);
+    if (!rt) return null;
+
+    const g = this.getGeometry(rt, heightmap);
+    const dir =
+      typeof impulseDir === 'number' && Number.isFinite(impulseDir) && impulseDir !== 0
+        ? Math.sign(impulseDir)
+        : Math.random() > 0.5
+          ? 1
+          : -1;
+    // 注入明显但柔和可控的弹性摇摆冲量 + 树底礼盒齐跳 + 枝叶微阵风抖动
+    rt.shakeVel = Math.max(-2.6, Math.min(2.6, rt.shakeVel + dir * 1.55));
+    rt.presentBounce = 1;
+    rt.gustForce = Math.min(1.35, rt.gustForce + 0.45);
+
+    (sound as (SoundEngine & { playTreeRustle?: (intensity?: number) => void }) | undefined)?.playTreeRustle?.(0.85);
+
+    return {
+      cx: g.cx,
+      midY: g.baseY - g.h * 0.48,
+      baseY: g.baseY,
+      width: g.w,
+    };
+  }
+
+  /** 返回指定圣诞树实时弹性摇晃状态（供单测验证砸树后树完好保留并触发晃动） */
+  public getTreeShakeState(
+    id: string
+  ): { shakeAngle: number; shakeVel: number; presentBounce: number } | null {
+    const rt = this.trees.find((t) => t.data.id === id);
+    if (!rt) return null;
+    return {
+      shakeAngle: rt.shakeAngle,
+      shakeVel: rt.shakeVel,
+      presentBounce: rt.presentBounce,
+    };
+  }
+
   public tryPointerDown(px: number, py: number, heightmap: SnowHeightmap): boolean {
     const id = this.hitTest(px, py, heightmap);
     if (!id) return false;

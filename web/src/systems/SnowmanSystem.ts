@@ -16,6 +16,13 @@ import {
   getWeatheredBarkPattern,
 } from '../utils/MaterialTextures';
 import { drawOpticalGlow, getSharedSceneLighting, getSnowGrainCanvas } from '../utils/OpticalLights';
+import {
+  getEffectiveWindowZ,
+  isPointOccludedByUpperWindow,
+  isWindowObstacle,
+  sortWindowsBackToFront,
+  withWindowOcclusionClip,
+} from '../utils/WindowOcclusion';
 import type {
   CompanionPeerInfo,
   ExternalSnowballHitEvent,
@@ -186,6 +193,7 @@ interface LandingPreview {
   targetY: number;
   radius: number;
   anchorMode: 'ground' | 'window';
+  obstacleId?: string;
   stability: SnowmanStability;
   slopeAngle: number;
   supportRatio: number;
@@ -366,6 +374,7 @@ interface LiveSnowmanFlyingBall {
 interface LiveSnowmanParticle {
   kind: 'heart' | 'star' | 'snow';
   layer: 'ground' | 'window';
+  obstacleId?: string;
   x: number;
   y: number;
   vx: number;
@@ -1062,8 +1071,8 @@ export class SnowmanSystem {
           },
           { x: wx, y: wy, state: 'grounded', vx: 0, vy: 0 }
         );
-        this.spawnLiveParticles('snow', 'window', wx, wy - 4, 8);
-        this.spawnLiveParticles('star', 'window', wx, wy - baseR * 2.4, 4);
+        this.spawnLiveParticles('snow', 'window', wx, wy - 4, 8, win.id);
+        this.spawnLiveParticles('star', 'window', wx, wy - baseR * 2.4, 4, win.id);
         sound?.playSnowmanPop();
         return rt.data;
       }
@@ -1186,8 +1195,8 @@ export class SnowmanSystem {
     rt.squash = 0.2;
     rt.wobbleVel += (Math.random() > 0.5 ? 1 : -1) * 4.5;
     this.armWaveBoost.set(snowmanId, 1.4);
-    this.spawnLiveParticles('snow', layer, hitX, hitY, 10);
-    this.spawnLiveParticles('star', layer, rt.worldX, rt.worldY - 36, 3);
+    this.spawnLiveParticles('snow', layer, hitX, hitY, 10, rt.data.obstacleId);
+    this.spawnLiveParticles('star', layer, rt.worldX, rt.worldY - 36, 3, rt.data.obstacleId);
     const ext = sound as ExtendedSoundLike | undefined;
     if (typeof ext?.playSnowballHit === 'function') {
       ext.playSnowballHit();
@@ -1373,14 +1382,24 @@ export class SnowmanSystem {
       minWindowSnowDepth?: number;
     }
   ): SnowBuildSurfaceHit | null {
-    // 1. 优先检测软件窗口顶缘可堆雪区域（自动避开最大化窗口右上角 172px 控制按钮区！）
+    // 1. 优先检测软件窗口顶缘可堆雪区域（自动避开最大化窗口右上角 172px 控制按钮区，且严格跳过被上层窗口压住的区域！）
     const minWinDepth = options?.allowThinWindowSnow ? 0 : (options?.minWindowSnowDepth ?? 0.5);
     let bestWin: SnowBuildSurfaceHit | null = null;
+    let bestWinZ = -Infinity;
     let bestWinDy = Infinity;
-    for (const obs of obstacles) {
-      if (obs.kind !== 'window') continue;
+    const totalObs = obstacles.length;
+    for (let i = 0; i < totalObs; i++) {
+      const obs = obstacles[i];
+      if (!isWindowObstacle(obs)) continue;
       const safeRightX = this.getWindowSafeRightX(obs);
       if (x < obs.x + 8 || x > safeRightX) continue;
+      // 被更高层软件窗口压住的窗顶位置禁止起球/叠雪人，防止穿模到顶层窗口内
+      if (
+        isPointOccludedByUpperWindow(x, obs.y, obs.id, obstacles) ||
+        isPointOccludedByUpperWindow(x, obs.y + 4, obs.id, obstacles)
+      ) {
+        continue;
+      }
       const winSnow = getWindowSnowDepth
         ? getWindowSnowDepth(obs.id, x)
         : (this.surfaceProviders.getWindowSnowDepth?.(obs.id, x) ?? 0);
@@ -1388,7 +1407,13 @@ export class SnowmanSystem {
       const topTol = Math.max(44, winSnow + 24);
       if (y >= obs.y - topTol && y <= obs.y + 26) {
         const dy = Math.abs(y - (obs.y - Math.min(18, winSnow * 0.5)));
-        if (dy < bestWinDy) {
+        const winZ = getEffectiveWindowZ(obs, i, totalObs);
+        if (
+          !bestWin ||
+          winZ > bestWinZ ||
+          (winZ === bestWinZ && dy < bestWinDy)
+        ) {
+          bestWinZ = winZ;
           bestWinDy = dy;
           bestWin = {
             kind: 'window',
@@ -1598,6 +1623,7 @@ export class SnowmanSystem {
         targetY: evalSup.surfaceY,
         radius: effR,
         anchorMode: evalSup.anchorMode,
+        obstacleId: evalSup.obstacleId,
         stability: evalSup.stability,
         slopeAngle: evalSup.slopeAngle,
         supportRatio: evalSup.supportRatio,
@@ -1958,19 +1984,36 @@ export class SnowmanSystem {
   ): SupportEvaluation {
     const footHalfW = Math.max(8, baseRadius * 0.62);
     let bestWin: SupportEvaluation | null = null;
+    let bestWinZ = -Infinity;
+    const totalObs = obstacles.length;
 
-    for (const obs of obstacles) {
-      if (obs.kind !== 'window') continue;
+    for (let i = 0; i < totalObs; i++) {
+      const obs = obstacles[i];
+      if (!isWindowObstacle(obs)) continue;
       if (excludeObstacleId && obs.id === excludeObstacleId) continue;
       // 水平方向只要雪球底座有一点与窗口顶面有接触投影就纳入评估（边缘放置才能触发真实倾倒！）
       if (x + footHalfW * 0.92 < obs.x || x - footHalfW * 0.92 > obs.x + obs.width) continue;
 
-      const surfY = this.getWindowSurfaceY(obs, clamp(x, obs.x + 2, obs.x + obs.width - 2));
+      const sampleX = clamp(x, obs.x + 2, obs.x + obs.width - 2);
+      const surfY = this.getWindowSurfaceY(obs, sampleX);
       // 支撑面必须在当前位置下方（允许 26px 容差兼容紧贴/微嵌入点击）
       if (surfY < fromY - 26) continue;
+      // 严格跳过被更高层软件窗口压住的窗顶位置，防止掉落雪人/雪球卡进上层窗口内部！
+      if (
+        isPointOccludedByUpperWindow(sampleX, surfY, obs.id, obstacles) ||
+        isPointOccludedByUpperWindow(sampleX, obs.y + 4, obs.id, obstacles)
+      ) {
+        continue;
+      }
 
-      if (!bestWin || surfY < bestWin.surfaceY) {
+      const winZ = getEffectiveWindowZ(obs, i, totalObs);
+      if (
+        !bestWin ||
+        surfY < bestWin.surfaceY - 2 ||
+        (Math.abs(surfY - bestWin.surfaceY) <= 2 && winZ > bestWinZ)
+      ) {
         bestWin = this.evaluateWindowSupport(obs, x, baseRadius, comShiftX);
+        bestWinZ = winZ;
       }
     }
 
@@ -2355,6 +2398,14 @@ export class SnowmanSystem {
     for (let i = this.branches.length - 1; i >= 0; i--) {
       const br = this.branches[i];
       if (br.state === 'flying') continue;
+      if (
+        br.state === 'grounded' &&
+        br.anchorMode === 'window' &&
+        br.obstacleId &&
+        isPointOccludedByUpperWindow(px, py, br.obstacleId, obstacles)
+      ) {
+        continue;
+      }
       const pos = this.resolveBranchPosition(br, heightmap, obstacles);
       if (Math.hypot(px - pos.x, py - pos.y) <= Math.max(26, br.length * 0.72)) {
         return br;
@@ -2693,6 +2744,7 @@ export class SnowmanSystem {
           targetY: evalSup.surfaceY,
           radius: effR,
           anchorMode: evalSup.anchorMode,
+          obstacleId: evalSup.obstacleId,
           stability: evalSup.stability,
           slopeAngle: evalSup.slopeAngle,
           supportRatio: evalSup.supportRatio,
@@ -2799,6 +2851,7 @@ export class SnowmanSystem {
         targetY: sup.surfaceY,
         radius: baseR,
         anchorMode: sup.anchorMode,
+        obstacleId: sup.obstacleId,
         stability: sup.stability,
         slopeAngle: sup.slopeAngle,
         supportRatio: sup.supportRatio,
@@ -3528,8 +3581,28 @@ export class SnowmanSystem {
   ): string | null {
     const hm = heightmap ?? this.lastHeightmap;
     const obs = obstacles ?? this.lastObstacles;
+    const totalObs = obs.length;
+    const winZMap = new Map<string, number>();
+    for (let i = 0; i < totalObs; i++) {
+      const o = obs[i];
+      if (isWindowObstacle(o)) {
+        winZMap.set(o.id, getEffectiveWindowZ(o, i, totalObs));
+      }
+    }
+
+    let bestId: string | null = null;
+    let bestZ = -Infinity;
+
     for (let i = this.items.length - 1; i >= 0; i--) {
       const it = this.items[i];
+      const onWin =
+        (it.physState === 'grounded' || it.physState === 'tipping') &&
+        it.data.anchorMode === 'window' &&
+        Boolean(it.data.obstacleId);
+      if (onWin && it.data.obstacleId && isPointOccludedByUpperWindow(px, py, it.data.obstacleId, obs)) {
+        continue;
+      }
+
       const foot = hm
         ? this.resolveFootPosition(it, hm, obs)
         : { x: it.worldX || it.data.xRatio * this.width, y: it.worldY || this.height - 24, visible: true };
@@ -3558,10 +3631,14 @@ export class SnowmanSystem {
         // 兼容点中雪人帽顶区域，右键删除更顺手
         Math.hypot(lx - m.headCx, ly - (m.headCy - m.hr * 1.15)) <= m.hr * 0.95 + 6
       ) {
-        return it.data.id;
+        const z = onWin && it.data.obstacleId ? (winZMap.get(it.data.obstacleId) ?? 0) + 1000 : -1000;
+        if (bestId === null || z > bestZ) {
+          bestId = it.data.id;
+          bestZ = z;
+        }
       }
     }
-    return null;
+    return bestId;
   }
 
   public hitTest(
@@ -3579,14 +3656,32 @@ export class SnowmanSystem {
     heightmap: SnowHeightmap,
     obstacles: ObstacleRect[]
   ): { stack: SnowballStackItem; hitHintZone: boolean } | null {
-    // 1. 优先命中雪球本体（扩大命中容差 +18px），确保点在雪球上时永远稳稳进入拖拽而非误触发滚新球！
+    // 1. 优先命中未被上层软件窗口遮挡的雪球本体（扩大命中容差 +18px），确保点在雪球上时稳稳进入拖拽！
+    const totalObs = obstacles.length;
+    const winZMap = new Map<string, number>();
+    for (let i = 0; i < totalObs; i++) {
+      const o = obstacles[i];
+      if (isWindowObstacle(o)) {
+        winZMap.set(o.id, getEffectiveWindowZ(o, i, totalObs));
+      }
+    }
+
+    let bestStack: SnowballStackItem | null = null;
+    let bestZ = -Infinity;
+
     for (let i = this.looseStacks.length - 1; i >= 0; i--) {
       const st = this.looseStacks[i];
+      const onWin = !st.fallingFromWindow && st.anchorMode === 'window' && Boolean(st.obstacleId);
+      if (onWin && st.obstacleId && isPointOccludedByUpperWindow(px, py, st.obstacleId, obstacles)) {
+        continue;
+      }
+
       const foot = this.resolveStackFoot(st, heightmap, obstacles);
       if (!foot.visible) continue;
 
       let curY = foot.y - st.balls[0].radius * 0.8;
       let prevR = st.balls[0].radius;
+      let matched = false;
       for (let b = 0; b < st.balls.length; b++) {
         const ball = st.balls[b];
         if (b > 0) {
@@ -3594,11 +3689,19 @@ export class SnowmanSystem {
           prevR = ball.radius;
         }
         if (Math.hypot(px - (foot.x + ball.offsetX), py - curY) <= ball.radius + 18) {
-          return { stack: st, hitHintZone: false };
+          matched = true;
+          break;
+        }
+      }
+      if (matched) {
+        const z = onWin && st.obstacleId ? (winZMap.get(st.obstacleId) ?? 0) + 1000 : -1000;
+        if (bestStack === null || z > bestZ) {
+          bestStack = st;
+          bestZ = z;
         }
       }
     }
-    return null;
+    return bestStack ? { stack: bestStack, hitHintZone: false } : null;
   }
 
   public triggerHappyBounce(id: string, sound?: SoundEngine): void {
@@ -4065,6 +4168,7 @@ export class SnowmanSystem {
         targetY: sup.surfaceY,
         radius: roll.radius,
         anchorMode: sup.anchorMode,
+        obstacleId: sup.obstacleId,
         stability: sup.stability,
         slopeAngle: sup.slopeAngle,
         supportRatio: sup.supportRatio,
@@ -5213,11 +5317,11 @@ export class SnowmanSystem {
         b.radius += 2.3 * dt;
         b.angle += (it.aiFacing * speed * dt) / Math.max(4, b.radius);
         if (Math.random() < dt * 8) {
-          this.spawnLiveParticles('snow', layer, it.worldX + it.aiFacing * (m.br + b.radius), it.worldY - 3, 1);
+          this.spawnLiveParticles('snow', layer, it.worldX + it.aiFacing * (m.br + b.radius), it.worldY - 3, 1, activeWin?.id);
         }
         if (b.radius >= b.targetRadius) {
-          this.spawnLiveParticles('snow', layer, it.worldX + it.aiFacing * (m.br + b.radius), it.worldY - 6, 8);
-          this.spawnLiveParticles('star', layer, it.worldX, it.worldY - m.totalH, 3);
+          this.spawnLiveParticles('snow', layer, it.worldX + it.aiFacing * (m.br + b.radius), it.worldY - 6, 8, activeWin?.id);
+          this.spawnLiveParticles('star', layer, it.worldX, it.worldY - m.totalH, 3, activeWin?.id);
           it.aiRollingBall = null;
           it.aiRollCooldown = 14 + Math.random() * 10;
           it.aiState = 'celebrate';
@@ -5545,7 +5649,7 @@ export class SnowmanSystem {
         it.aiFacing = near.x >= it.worldX ? 1 : -1;
         it.bounceVel = -110;
         this.armWaveBoost.set(it.data.id, 1.8);
-        this.spawnLiveParticles('star', layer, it.worldX, it.worldY - 46, 3);
+        this.spawnLiveParticles('star', layer, it.worldX, it.worldY - 46, 3, activeWin?.id);
         return true;
       }
     }
@@ -5621,7 +5725,7 @@ export class SnowmanSystem {
           if (p.surface !== sb.layer) continue;
           if (Math.hypot(sb.x - p.x, sb.y - (p.y - 20)) <= 22) {
             hit = true;
-            this.spawnLiveParticles('snow', sb.layer, sb.x, sb.y, 10);
+            this.spawnLiveParticles('snow', sb.layer, sb.x, sb.y, 10, sb.obstacleId);
             this.pendingExternalHits.push({ targetId: p.id, x: sb.x, y: sb.y, layer: sb.layer });
             const ext = sound as ExtendedSoundLike | undefined;
             if (typeof ext?.playSnowballHit === 'function') ext.playSnowballHit();
@@ -5654,7 +5758,7 @@ export class SnowmanSystem {
       }
 
       if (sb.y >= floorY || sb.age >= sb.maxAge || sb.x < -30 || sb.x > this.width + 30) {
-        this.spawnLiveParticles('snow', sb.layer, sb.x, Math.min(sb.y, floorY), 7);
+        this.spawnLiveParticles('snow', sb.layer, sb.x, Math.min(sb.y, floorY), 7, sb.obstacleId);
         this.liveFlyingBalls.splice(i, 1);
       }
     }
@@ -5665,7 +5769,8 @@ export class SnowmanSystem {
     layer: 'ground' | 'window',
     x: number,
     y: number,
-    count: number
+    count: number,
+    obstacleId?: string
   ): void {
     for (let i = 0; i < count; i++) {
       if (this.liveParticles.length >= 90) this.liveParticles.shift();
@@ -5675,6 +5780,7 @@ export class SnowmanSystem {
         this.liveParticles.push({
           kind: 'snow',
           layer,
+          obstacleId: layer === 'window' ? obstacleId : undefined,
           x: x + (Math.random() - 0.5) * 8,
           y: y + (Math.random() - 0.5) * 6,
           vx: Math.cos(ang) * spd,
@@ -5688,6 +5794,7 @@ export class SnowmanSystem {
         this.liveParticles.push({
           kind: 'heart',
           layer,
+          obstacleId: layer === 'window' ? obstacleId : undefined,
           x: x + (Math.random() - 0.5) * 14,
           y,
           vx: (Math.random() - 0.5) * 20,
@@ -5703,6 +5810,7 @@ export class SnowmanSystem {
         this.liveParticles.push({
           kind: 'star',
           layer,
+          obstacleId: layer === 'window' ? obstacleId : undefined,
           x,
           y,
           vx: Math.cos(ang) * spd,
@@ -5778,7 +5886,145 @@ export class SnowmanSystem {
     obstacles: ObstacleRect[],
     layer: 'ground' | 'window'
   ): void {
-    // 0. 优先绘制拖拽/悬空放球时的实时物理落点投影光影（按归属层分流）
+    if (layer === 'window') {
+      // 多软件窗口堆叠零穿模：按 effectiveZ 从底到顶逐窗分组并包裹 evenodd 反向遮挡裁剪！
+      const orderedWins = sortWindowsBackToFront(obstacles);
+      const winIdSet = new Set(orderedWins.map((w) => w.id));
+      const allArmSlots = this.draggingBranchId && heightmap ? this.getAllArmSlots(heightmap, obstacles) : [];
+
+      const drawnBalls = new Set<LiveSnowmanFlyingBall>();
+      const drawnParticles = new Set<LiveSnowmanParticle>();
+      const drawnBranches = new Set<string>();
+
+      for (const win of orderedWins) {
+        const winId = win.id;
+        const winPreview =
+          this.landingPreview &&
+          this.landingPreview.anchorMode === 'window' &&
+          this.landingPreview.obstacleId === winId
+            ? this.landingPreview
+            : null;
+        const winStacks: SnowballStackItem[] = [];
+        for (const st of this.looseStacks) {
+          const isDragged = this.draggingStack?.stackId === st.id && this.draggingStack.moved;
+          if (!isDragged && !st.fallingFromWindow && st.anchorMode === 'window' && st.obstacleId === winId) {
+            winStacks.push(st);
+          }
+        }
+        const winItems: SnowmanRuntime[] = [];
+        for (const rt of this.items) {
+          const onWin =
+            (rt.physState === 'grounded' || rt.physState === 'tipping') &&
+            rt.data.anchorMode === 'window' &&
+            rt.data.obstacleId === winId &&
+            rt.aiState !== 'plow-jump' &&
+            rt.aiState !== 'plow-pushed';
+          if (onWin) winItems.push(rt);
+        }
+        const winFlying = this.liveFlyingBalls.filter(
+          (sb) => sb.layer === 'window' && sb.obstacleId === winId
+        );
+        const winParts = this.liveParticles.filter(
+          (p) => p.layer === 'window' && p.obstacleId === winId
+        );
+        const winSlots = allArmSlots.filter((s) => {
+          const rt = this.items.find((it) => it.data.id === s.snowmanId);
+          return rt?.data.anchorMode === 'window' && rt.data.obstacleId === winId;
+        });
+        const winBranches = heightmap
+          ? this.branches.filter(
+              (br) => br.state === 'grounded' && br.anchorMode === 'window' && br.obstacleId === winId
+            )
+          : [];
+        const winRolling =
+          this.rolling && this.rolling.anchorMode === 'window' && this.rolling.obstacleId === winId
+            ? this.rolling
+            : null;
+
+        if (
+          !winPreview &&
+          winStacks.length === 0 &&
+          winItems.length === 0 &&
+          winFlying.length === 0 &&
+          winParts.length === 0 &&
+          winSlots.length === 0 &&
+          winBranches.length === 0 &&
+          !winRolling
+        ) {
+          continue;
+        }
+
+        withWindowOcclusionClip(ctx, this.width, this.height, winId, obstacles, () => {
+          if (winPreview) {
+            this.renderLandingPreview(ctx, winPreview, timeSec);
+          }
+          for (const st of winStacks) {
+            this.drawLooseStackItem(ctx, st, timeSec, heightmap, obstacles);
+          }
+          for (const rt of winItems) {
+            this.drawSnowmanRuntimeItem(ctx, rt, timeSec, heightmap, editMode, obstacles);
+          }
+          for (const sb of winFlying) {
+            this.drawSingleLiveFlyingBall(ctx, sb);
+            drawnBalls.add(sb);
+          }
+          for (const p of winParts) {
+            this.drawSingleLiveParticle(ctx, p);
+            drawnParticles.add(p);
+          }
+          for (const s of winSlots) {
+            this.drawArmSlotHint(ctx, s, timeSec);
+          }
+          if (heightmap) {
+            for (const br of winBranches) {
+              this.drawSingleFallenBranch(ctx, br, timeSec, heightmap, obstacles);
+              drawnBranches.add(br.id);
+            }
+          }
+          if (winRolling) {
+            this.drawRollingSnowballOverlay(ctx, winRolling, timeSec);
+          }
+        });
+      }
+
+      // 兜底绘制无有效窗口归属的过渡帧窗口层元素（如无 obstacleId 的旧预览或刚关窗瞬间残留粒子）
+      if (
+        this.landingPreview &&
+        this.landingPreview.anchorMode === 'window' &&
+        (!this.landingPreview.obstacleId || !winIdSet.has(this.landingPreview.obstacleId))
+      ) {
+        this.renderLandingPreview(ctx, this.landingPreview, timeSec);
+      }
+      for (const sb of this.liveFlyingBalls) {
+        if (sb.layer === 'window' && !drawnBalls.has(sb)) {
+          this.drawSingleLiveFlyingBall(ctx, sb);
+        }
+      }
+      for (const p of this.liveParticles) {
+        if (p.layer === 'window' && !drawnParticles.has(p)) {
+          this.drawSingleLiveParticle(ctx, p);
+        }
+      }
+      if (heightmap) {
+        for (const br of this.branches) {
+          if (br.state === 'grounded' && br.anchorMode === 'window' && !drawnBranches.has(br.id)) {
+            if (!br.obstacleId || !winIdSet.has(br.obstacleId)) {
+              this.drawSingleFallenBranch(ctx, br, timeSec, heightmap, obstacles);
+            }
+          }
+        }
+      }
+      if (
+        this.rolling &&
+        this.rolling.anchorMode === 'window' &&
+        (!this.rolling.obstacleId || !winIdSet.has(this.rolling.obstacleId))
+      ) {
+        this.drawRollingSnowballOverlay(ctx, this.rolling, timeSec);
+      }
+      return;
+    }
+
+    // 0. 优先绘制拖拽/悬空放球时的实时物理落点投影光影（底雪层）
     if (this.landingPreview && this.landingPreview.anchorMode === layer) {
       this.renderLandingPreview(ctx, this.landingPreview, timeSec);
     }
@@ -5789,67 +6035,7 @@ export class SnowmanSystem {
       const stLayer: 'ground' | 'window' =
         !isDragged && !st.fallingFromWindow && st.anchorMode === 'window' ? 'window' : 'ground';
       if (stLayer !== layer) continue;
-
-      const foot = isDragged
-        ? { x: this.draggingStack!.x, y: this.draggingStack!.y + st.balls[0].radius * 0.8, visible: true }
-        : heightmap
-          ? this.resolveStackFoot(st, heightmap, obstacles)
-          : this.resolveWindowOnlyStackFoot(st, obstacles);
-      if (!foot.visible) continue;
-
-      const sq = st.squash ?? 0;
-      ctx.save();
-      ctx.translate(foot.x, foot.y);
-      ctx.scale(1 + sq * 0.65, 1 - sq * 0.55);
-
-      let curY = -st.balls[0].radius * 0.8;
-      let prevR = st.balls[0].radius;
-      for (let i = 0; i < st.balls.length; i++) {
-        const b = st.balls[i];
-        if (i > 0) {
-          curY -= prevR * 0.74 + b.radius * 0.7;
-          prevR = b.radius;
-        }
-        const contour = this.getLooseContour(b.seed ?? i * 977 + b.radius * 31, i === 0);
-        this.drawOrganicSnowball(
-          ctx,
-          b.offsetX,
-          curY,
-          b.radius,
-          contour,
-          i === 0 ? st.rollAngle ?? 0 : 0,
-          timeSec,
-          -0.34,
-          i === 0 && !isDragged && !st.fallingFromWindow,
-          0
-        );
-      }
-      ctx.restore();
-
-      if (!isDragged && !st.fallingFromWindow && this.hoveredSnapStackId === st.id && heightmap) {
-        const top = this.getStackTopInfo(st, heightmap, obstacles);
-        const hintR = Math.max(12, top.topRadius * 0.78);
-        const glowY = top.topY - hintR * 0.35;
-        const pulse = 0.86 + 0.14 * Math.sin(timeSec * 6.2);
-
-        ctx.save();
-        drawOpticalGlow(ctx, top.x, glowY, hintR * 2.15 * pulse, '#fff4dc', 0.72, true);
-        drawOpticalGlow(ctx, top.x, top.topY - 2, hintR * 1.25 * pulse, '#e6f6ff', 0.56, true);
-        const mistGrad = ctx.createRadialGradient(top.x, glowY, 1, top.x, glowY, hintR * 1.35);
-        mistGrad.addColorStop(0, 'rgba(255, 252, 242, 0.55)');
-        mistGrad.addColorStop(0.55, 'rgba(255, 238, 200, 0.22)');
-        mistGrad.addColorStop(1, 'rgba(255, 240, 210, 0)');
-        ctx.fillStyle = mistGrad;
-        ctx.beginPath();
-        ctx.ellipse(top.x, glowY, hintR * 1.35, hintR * 0.68, 0, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.font = '600 11.5px "Segoe UI", "Microsoft YaHei", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = '#fff5dc';
-        ctx.fillText('松手叠上去 ✨', top.x, top.topY - hintR * 1.15 - 6);
-        ctx.restore();
-      }
+      this.drawLooseStackItem(ctx, st, timeSec, heightmap, obstacles);
     }
 
     // 2. 绘制成品活雪人（按归属层严格分流，零重影！）
@@ -5863,53 +6049,12 @@ export class SnowmanSystem {
           ? 'window'
           : 'ground';
       if (rtLayer !== layer) continue;
-
-      const foot = heightmap
-        ? this.resolveFootPosition(rt, heightmap, obstacles)
-        : this.resolveWindowOnlySnowmanFoot(rt, obstacles);
-      if (!foot.visible && rt.physState === 'grounded') continue;
-
-      if ((rt.physState === 'airborne' || rt.physState === 'tumbling') && heightmap) {
-        const m = this.getSnowmanMetrics(rt.data, rt.dna);
-        const sup = this.evaluateSupportBelow(foot.x, foot.y, m.br, heightmap, obstacles, rt.ignoreObstacleId);
-        const alt = Math.max(0, sup.surfaceY - foot.y);
-        const fade = clamp(1 - alt / 320, 0.12, 0.85);
-        ctx.save();
-        ctx.translate(foot.x, sup.surfaceY);
-        ctx.rotate(sup.slopeAngle);
-        ctx.fillStyle = `rgba(116, 156, 202, ${(0.34 * fade).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.ellipse(0, 0, m.br * (0.95 - (1 - fade) * 0.35), m.br * 0.25 * fade, 0, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
-
-      const breathe = Math.sin(timeSec * rt.dna.breatheFreq + rt.dna.breathePhase) * 0.017;
-      this.drawCompleteSnowman(
-        ctx,
-        rt,
-        foot.x,
-        foot.y,
-        breathe,
-        timeSec,
-        editMode && rt.data.id === this.selectedId
-      );
-
-      // 活雪人推滚中的玩耍小雪球（已全面取消头顶情绪气泡！）
-      if (rt.aiState === 'roll-snowball' && rt.aiRollingBall && rt.physState === 'grounded') {
-        const m = this.getSnowmanMetrics(rt.data, rt.dna);
-        const rb = rt.aiRollingBall;
-        const bx = foot.x + rt.aiFacing * (m.br + rb.radius + 4);
-        const by = foot.y - rb.radius + 1;
-        this.drawLiveSnowballOrb(ctx, bx, by, rb.radius);
-      }
+      this.drawSnowmanRuntimeItem(ctx, rt, timeSec, heightmap, editMode, obstacles);
     }
 
     // 2b. 碎雪块、高空摔碎雪雾云团与配饰残件（底雪/自由落体层）
-    if (layer === 'ground') {
-      this.renderSnowChunks(ctx);
-      this.renderShatterEffects(ctx);
-    }
+    this.renderSnowChunks(ctx);
+    this.renderShatterEffects(ctx);
 
     // 2c. 活雪人打雪仗抛物线雪球与欢庆粒子（严格分层）
     this.renderLiveFlyingBalls(ctx, layer);
@@ -5922,24 +6067,7 @@ export class SnowmanSystem {
         const rt = this.items.find((it) => it.data.id === s.snowmanId);
         const slotLayer: 'ground' | 'window' = rt?.data.anchorMode === 'window' ? 'window' : 'ground';
         if (slotLayer !== layer) continue;
-        const isHovered =
-          this.hoveredArmSlot?.snowmanId === s.snowmanId && this.hoveredArmSlot.side === s.side;
-        const pulse = 0.78 + 0.22 * Math.sin(timeSec * 6.5);
-        ctx.save();
-        if (isHovered) {
-          drawOpticalGlow(ctx, s.x, s.y, 28 * pulse, '#80ffdb', 0.85, true);
-        } else if (!s.hasArm) {
-          drawOpticalGlow(ctx, s.x, s.y, 20 * pulse, '#ffd670', 0.52, false);
-        } else {
-          drawOpticalGlow(ctx, s.x, s.y, 16 * pulse, '#ffe4a8', 0.3, false);
-        }
-        if (isHovered) {
-          ctx.font = '600 11.5px "Segoe UI", "Microsoft YaHei", sans-serif';
-          ctx.textAlign = 'center';
-          ctx.fillStyle = '#c8fff2';
-          ctx.fillText(`松手装上${s.side === 'left' ? '左' : '右'}手臂 🌿`, s.x, s.y - 18);
-        }
-        ctx.restore();
+        this.drawArmSlotHint(ctx, s, timeSec);
       }
     }
 
@@ -5948,38 +6076,186 @@ export class SnowmanSystem {
       this.renderFallenBranches(ctx, timeSec, heightmap, obstacles, layer);
     }
 
-    // 3. 正在滚的新雪球（窗顶起球将在 windowFxOverlay 置顶层同步可见！）
+    // 3. 正在滚的新雪球
     if (this.rolling) {
       const rollLayer: 'ground' | 'window' = this.rolling.anchorMode === 'window' ? 'window' : 'ground';
       if (rollLayer === layer) {
-        const contour = this.getLooseContour(this.rolling.seed, true);
-        this.drawOrganicSnowball(
-          ctx,
-          this.rolling.x,
-          this.rolling.y,
-          this.rolling.radius,
-          contour,
-          this.rolling.angle,
-          timeSec,
-          -0.34,
-          !this.rolling.airborneSpawn,
-          0
-        );
-        ctx.save();
-        ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillStyle = '#fff3d1';
-        const label = this.hoveredSnapStackId
-          ? `松手叠放此球（半径 ${Math.round(this.rolling.radius)}px）✨`
-          : this.rolling.airborneSpawn
-            ? `松手自由下落落位（大小 ${Math.round(this.rolling.radius)}）`
-            : this.rolling.anchorMode === 'window'
-              ? `在窗口雪顶滚雪球（大小 ${Math.round(this.rolling.radius)}）`
-              : `左右拖动滚大雪球（大小 ${Math.round(this.rolling.radius)}）`;
-        ctx.fillText(label, this.rolling.x, this.rolling.y - this.rolling.radius - 12);
-        ctx.restore();
+        this.drawRollingSnowballOverlay(ctx, this.rolling, timeSec);
       }
     }
+  }
+
+  private drawLooseStackItem(
+    ctx: CanvasRenderingContext2D,
+    st: SnowballStackItem,
+    timeSec: number,
+    heightmap: SnowHeightmap | null,
+    obstacles: ObstacleRect[]
+  ): void {
+    const isDragged = this.draggingStack?.stackId === st.id && this.draggingStack.moved;
+    const foot = isDragged
+      ? { x: this.draggingStack!.x, y: this.draggingStack!.y + st.balls[0].radius * 0.8, visible: true }
+      : heightmap
+        ? this.resolveStackFoot(st, heightmap, obstacles)
+        : this.resolveWindowOnlyStackFoot(st, obstacles);
+    if (!foot.visible) return;
+
+    const sq = st.squash ?? 0;
+    ctx.save();
+    ctx.translate(foot.x, foot.y);
+    ctx.scale(1 + sq * 0.65, 1 - sq * 0.55);
+
+    let curY = -st.balls[0].radius * 0.8;
+    let prevR = st.balls[0].radius;
+    for (let i = 0; i < st.balls.length; i++) {
+      const b = st.balls[i];
+      if (i > 0) {
+        curY -= prevR * 0.74 + b.radius * 0.7;
+        prevR = b.radius;
+      }
+      const contour = this.getLooseContour(b.seed ?? i * 977 + b.radius * 31, i === 0);
+      this.drawOrganicSnowball(
+        ctx,
+        b.offsetX,
+        curY,
+        b.radius,
+        contour,
+        i === 0 ? st.rollAngle ?? 0 : 0,
+        timeSec,
+        -0.34,
+        i === 0 && !isDragged && !st.fallingFromWindow,
+        0
+      );
+    }
+    ctx.restore();
+
+    if (!isDragged && !st.fallingFromWindow && this.hoveredSnapStackId === st.id && heightmap) {
+      const top = this.getStackTopInfo(st, heightmap, obstacles);
+      const hintR = Math.max(12, top.topRadius * 0.78);
+      const glowY = top.topY - hintR * 0.35;
+      const pulse = 0.86 + 0.14 * Math.sin(timeSec * 6.2);
+
+      ctx.save();
+      drawOpticalGlow(ctx, top.x, glowY, hintR * 2.15 * pulse, '#fff4dc', 0.72, true);
+      drawOpticalGlow(ctx, top.x, top.topY - 2, hintR * 1.25 * pulse, '#e6f6ff', 0.56, true);
+      const mistGrad = ctx.createRadialGradient(top.x, glowY, 1, top.x, glowY, hintR * 1.35);
+      mistGrad.addColorStop(0, 'rgba(255, 252, 242, 0.55)');
+      mistGrad.addColorStop(0.55, 'rgba(255, 238, 200, 0.22)');
+      mistGrad.addColorStop(1, 'rgba(255, 240, 210, 0)');
+      ctx.fillStyle = mistGrad;
+      ctx.beginPath();
+      ctx.ellipse(top.x, glowY, hintR * 1.35, hintR * 0.68, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = '600 11.5px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#fff5dc';
+      ctx.fillText('松手叠上去 ✨', top.x, top.topY - hintR * 1.15 - 6);
+      ctx.restore();
+    }
+  }
+
+  private drawSnowmanRuntimeItem(
+    ctx: CanvasRenderingContext2D,
+    rt: SnowmanRuntime,
+    timeSec: number,
+    heightmap: SnowHeightmap | null,
+    editMode: boolean,
+    obstacles: ObstacleRect[]
+  ): void {
+    const foot = heightmap
+      ? this.resolveFootPosition(rt, heightmap, obstacles)
+      : this.resolveWindowOnlySnowmanFoot(rt, obstacles);
+    if (!foot.visible && rt.physState === 'grounded') return;
+
+    if ((rt.physState === 'airborne' || rt.physState === 'tumbling') && heightmap) {
+      const m = this.getSnowmanMetrics(rt.data, rt.dna);
+      const sup = this.evaluateSupportBelow(foot.x, foot.y, m.br, heightmap, obstacles, rt.ignoreObstacleId);
+      const alt = Math.max(0, sup.surfaceY - foot.y);
+      const fade = clamp(1 - alt / 320, 0.12, 0.85);
+      ctx.save();
+      ctx.translate(foot.x, sup.surfaceY);
+      ctx.rotate(sup.slopeAngle);
+      ctx.fillStyle = `rgba(92, 132, 182, ${(0.34 * fade).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, m.br * (0.95 - (1 - fade) * 0.35), m.br * 0.25 * fade, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    const breathe = Math.sin(timeSec * rt.dna.breatheFreq + rt.dna.breathePhase) * 0.017;
+    this.drawCompleteSnowman(
+      ctx,
+      rt,
+      foot.x,
+      foot.y,
+      breathe,
+      timeSec,
+      editMode && rt.data.id === this.selectedId
+    );
+
+    // 活雪人推滚中的玩耍小雪球（已全面取消头顶情绪气泡！）
+    if (rt.aiState === 'roll-snowball' && rt.aiRollingBall && rt.physState === 'grounded') {
+      const m = this.getSnowmanMetrics(rt.data, rt.dna);
+      const rb = rt.aiRollingBall;
+      const bx = foot.x + rt.aiFacing * (m.br + rb.radius + 4);
+      const by = foot.y - rb.radius + 1;
+      this.drawLiveSnowballOrb(ctx, bx, by, rb.radius);
+    }
+  }
+
+  private drawArmSlotHint(ctx: CanvasRenderingContext2D, s: ArmSlotInfo, timeSec: number): void {
+    const isHovered =
+      this.hoveredArmSlot?.snowmanId === s.snowmanId && this.hoveredArmSlot.side === s.side;
+    const pulse = 0.78 + 0.22 * Math.sin(timeSec * 6.5);
+    ctx.save();
+    if (isHovered) {
+      drawOpticalGlow(ctx, s.x, s.y, 28 * pulse, '#80ffdb', 0.85, true);
+    } else if (!s.hasArm) {
+      drawOpticalGlow(ctx, s.x, s.y, 20 * pulse, '#ffd670', 0.52, false);
+    } else {
+      drawOpticalGlow(ctx, s.x, s.y, 16 * pulse, '#ffe4a8', 0.3, false);
+    }
+    if (isHovered) {
+      ctx.font = '600 11.5px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#c8fff2';
+      ctx.fillText(`松手装上${s.side === 'left' ? '左' : '右'}手臂 🌿`, s.x, s.y - 18);
+    }
+    ctx.restore();
+  }
+
+  private drawRollingSnowballOverlay(
+    ctx: CanvasRenderingContext2D,
+    roll: RollingSnowball,
+    timeSec: number
+  ): void {
+    const contour = this.getLooseContour(roll.seed, true);
+    this.drawOrganicSnowball(
+      ctx,
+      roll.x,
+      roll.y,
+      roll.radius,
+      contour,
+      roll.angle,
+      timeSec,
+      -0.34,
+      !roll.airborneSpawn,
+      0
+    );
+    ctx.save();
+    ctx.font = '12px "Segoe UI", "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#fff3d1';
+    const label = this.hoveredSnapStackId
+      ? `松手叠放此球（半径 ${Math.round(roll.radius)}px）✨`
+      : roll.airborneSpawn
+        ? `松手自由下落落位（大小 ${Math.round(roll.radius)}）`
+        : roll.anchorMode === 'window'
+          ? `在窗口雪顶滚雪球（大小 ${Math.round(roll.radius)}）`
+          : `左右拖动滚大雪球（大小 ${Math.round(roll.radius)}）`;
+    ctx.fillText(label, roll.x, roll.y - roll.radius - 12);
+    ctx.restore();
   }
 
   private resolveWindowOnlySnowmanFoot(
@@ -6029,60 +6305,68 @@ export class SnowmanSystem {
     ctx.restore();
   }
 
+  private drawSingleLiveFlyingBall(ctx: CanvasRenderingContext2D, sb: LiveSnowmanFlyingBall): void {
+    ctx.save();
+    for (let i = 0; i < sb.trail.length - 1; i++) {
+      const pt = sb.trail[i];
+      const frac = (i + 1) / sb.trail.length;
+      ctx.fillStyle = `rgba(255, 255, 255, ${(frac * 0.42).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, sb.radius * frac * 0.68, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    this.drawLiveSnowballOrb(ctx, sb.x, sb.y, sb.radius);
+    ctx.restore();
+  }
+
   private renderLiveFlyingBalls(ctx: CanvasRenderingContext2D, layer: 'ground' | 'window'): void {
     for (const sb of this.liveFlyingBalls) {
       if (sb.layer !== layer) continue;
-      ctx.save();
-      for (let i = 0; i < sb.trail.length - 1; i++) {
-        const pt = sb.trail[i];
-        const frac = (i + 1) / sb.trail.length;
-        ctx.fillStyle = `rgba(255, 255, 255, ${(frac * 0.42).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, sb.radius * frac * 0.68, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      this.drawLiveSnowballOrb(ctx, sb.x, sb.y, sb.radius);
-      ctx.restore();
+      this.drawSingleLiveFlyingBall(ctx, sb);
     }
+  }
+
+  private drawSingleLiveParticle(ctx: CanvasRenderingContext2D, p: LiveSnowmanParticle): void {
+    const alpha = clamp(1 - p.age / p.maxAge, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(p.x, p.y);
+    if (p.kind === 'snow') {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (p.kind === 'heart') {
+      const s = p.size * 0.55;
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      ctx.moveTo(0, s * 1.1);
+      ctx.bezierCurveTo(-s * 1.6, s * 0.1, -s * 1.5, -s * 1.2, 0, -s * 0.35);
+      ctx.bezierCurveTo(s * 1.5, -s * 1.2, s * 1.6, s * 0.1, 0, s * 1.1);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      ctx.fillStyle = p.color;
+      ctx.beginPath();
+      const inner = p.size * 0.35;
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4;
+        const rad = i % 2 === 0 ? p.size : inner;
+        const px = Math.cos(a) * rad;
+        const py = Math.sin(a) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
   private renderLiveParticles(ctx: CanvasRenderingContext2D, layer: 'ground' | 'window'): void {
     for (const p of this.liveParticles) {
       if (p.layer !== layer) continue;
-      const alpha = clamp(1 - p.age / p.maxAge, 0, 1);
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.translate(p.x, p.y);
-      if (p.kind === 'snow') {
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (p.kind === 'heart') {
-        const s = p.size * 0.55;
-        ctx.fillStyle = p.color;
-        ctx.beginPath();
-        ctx.moveTo(0, s * 1.1);
-        ctx.bezierCurveTo(-s * 1.6, s * 0.1, -s * 1.5, -s * 1.2, 0, -s * 0.35);
-        ctx.bezierCurveTo(s * 1.5, -s * 1.2, s * 1.6, s * 0.1, 0, s * 1.1);
-        ctx.closePath();
-        ctx.fill();
-      } else {
-        ctx.fillStyle = p.color;
-        ctx.beginPath();
-        const inner = p.size * 0.35;
-        for (let i = 0; i < 8; i++) {
-          const a = (i * Math.PI) / 4;
-          const rad = i % 2 === 0 ? p.size : inner;
-          const px = Math.cos(a) * rad;
-          const py = Math.sin(a) * rad;
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.restore();
+      this.drawSingleLiveParticle(ctx, p);
     }
   }
 
@@ -6558,52 +6842,58 @@ export class SnowmanSystem {
     slopeAngle: number
   ): void {
     const lighting = getSharedSceneLighting();
-    void lighting;
+    const effLightDir = clamp(lightDirX * 0.55 + lighting.keyLightDirX * 0.45, -0.46, 0.46);
+    const warmWash = clamp(
+      lighting.warmLightIntensity * lighting.liveFlicker * 0.16 + lighting.userWarmthBoost * 0.08,
+      0.06,
+      0.22
+    );
 
     ctx.save();
     ctx.translate(cx, cy);
 
-    // 1. 清透柔淡冰蓝接触微阴影（与纯白雪毯自然衔接，告别黑泥暗影）
+    // 1. 2.5D 双层真实雪面接触阴影（外层清透冰蓝环境影 + 紧贴底部的深色雪窝接触 AO 核心，彻底消除飘浮贴纸感）
     if (drawBaseAO) {
       ctx.save();
-      ctx.translate(0, r * contour.scaleY * 0.85);
+      ctx.translate(0, r * contour.scaleY * 0.86);
       ctx.rotate(slopeAngle * 0.35);
-      const aoOuterR = r * contour.scaleX * 1.24;
-      const aoOuter = ctx.createRadialGradient(0, 0.5, 1, 0, 0.5, aoOuterR);
-      aoOuter.addColorStop(0, 'rgba(116, 158, 206, 0.30)');
-      aoOuter.addColorStop(0.55, 'rgba(150, 188, 228, 0.16)');
+      const aoOuterR = r * contour.scaleX * 1.32;
+      const aoOuter = ctx.createRadialGradient(0, 0.6, 1, 0, 0.6, aoOuterR);
+      aoOuter.addColorStop(0, 'rgba(94, 136, 188, 0.34)');
+      aoOuter.addColorStop(0.55, 'rgba(138, 178, 222, 0.16)');
       aoOuter.addColorStop(1, 'rgba(183, 211, 242, 0)');
       ctx.fillStyle = aoOuter;
       ctx.beginPath();
-      ctx.ellipse(0, 0.8, aoOuterR, Math.max(4.4, r * 0.28), 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0.9, aoOuterR, Math.max(4.8, r * 0.3), 0, 0, Math.PI * 2);
       ctx.fill();
 
-      const aoCoreR = r * contour.scaleX * 0.86;
+      // 高密度紧贴脚底的接触 AO 核（微缩手办级落地实感）
+      const aoCoreR = r * contour.scaleX * 0.84;
       const aoCore = ctx.createRadialGradient(0, 0, 0.5, 0, 0, aoCoreR);
-      aoCore.addColorStop(0, 'rgba(98, 140, 190, 0.32)');
-      aoCore.addColorStop(0.7, 'rgba(146, 184, 224, 0.12)');
+      aoCore.addColorStop(0, 'rgba(38, 62, 102, 0.42)');
+      aoCore.addColorStop(0.62, 'rgba(98, 140, 190, 0.20)');
       aoCore.addColorStop(1, 'rgba(183, 211, 242, 0)');
       ctx.fillStyle = aoCore;
       ctx.beginPath();
-      ctx.ellipse(0, 0, aoCoreR, Math.max(2.8, r * 0.17), 0, 0, Math.PI * 2);
+      ctx.ellipse(0, -0.1, aoCoreR, Math.max(2.9, r * 0.17), 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
 
-    // 2. 纯白蓬松奶油手搓有机雪球主体（高明度纯白受光面 + 淡冰蓝柔影）
+    // 2. 纯白蓬松奶油手搓有机雪球主体（高明度纯白受光面 + 双源微光 + 淡冰蓝柔影，与雪层 100% 色系统一）
     ctx.save();
     if (rollAngle !== 0) {
       ctx.rotate(rollAngle);
     }
     traceOrganicBallPath(ctx, r, contour);
 
-    const lx = r * clamp(lightDirX, -0.45, 0.45);
+    const lx = r * effLightDir;
     const ly = -r * 0.38;
-    const grad = ctx.createRadialGradient(lx, ly, r * 0.06, -lx * 0.2, r * 0.14, r * 1.26);
+    const grad = ctx.createRadialGradient(lx, ly, r * 0.06, -lx * 0.22, r * 0.16, r * 1.28);
     grad.addColorStop(0.0, '#ffffff');
     grad.addColorStop(0.36, '#fbfdff');
     grad.addColorStop(0.66, '#f0f7ff');
-    grad.addColorStop(0.86, '#d3e6fa');
+    grad.addColorStop(0.86, '#cfe3f8');
     grad.addColorStop(0.95, '#b7d3f2');
     grad.addColorStop(1.0, '#cce3fa');
     ctx.fillStyle = grad;
@@ -6613,18 +6903,49 @@ export class SnowmanSystem {
 
     // 顶部柔和纯白蓬松高光面（增强立体洁白奶油球质感）
     const topGlow = ctx.createRadialGradient(lx * 0.9, -r * 0.42, r * 0.04, lx * 0.7, -r * 0.32, r * 0.92);
-    topGlow.addColorStop(0, 'rgba(255, 255, 255, 0.82)');
-    topGlow.addColorStop(0.55, 'rgba(255, 255, 255, 0.22)');
+    topGlow.addColorStop(0, 'rgba(255, 255, 255, 0.86)');
+    topGlow.addColorStop(0.55, 'rgba(255, 255, 255, 0.24)');
     topGlow.addColorStop(1, 'rgba(255, 255, 255, 0)');
     ctx.fillStyle = topGlow;
     ctx.fillRect(-r * 1.4, -r * 1.4, r * 2.8, r * 2.8);
 
+    // 极克制的双源侧向暖金受光微晕（保留纯白洁净质感，赋予微缩手办立体温润感）
+    const warmKey = ctx.createRadialGradient(
+      lx * 1.15,
+      -r * 0.32,
+      r * 0.06,
+      lx * 0.85,
+      -r * 0.2,
+      r * 0.95
+    );
+    warmKey.addColorStop(0, `rgba(255, 242, 214, ${warmWash.toFixed(3)})`);
+    warmKey.addColorStop(0.6, `rgba(255, 245, 224, ${(warmWash * 0.35).toFixed(3)})`);
+    warmKey.addColorStop(1, 'rgba(255, 245, 224, 0)');
+    ctx.fillStyle = warmKey;
+    ctx.fillRect(-r * 1.4, -r * 1.4, r * 2.8, r * 2.8);
+
     // 底部柔和淡冰蓝次表面过渡（保持洁白干净、零发灰发脏）
     const sssGrad = ctx.createRadialGradient(-lx * 1.2, r * 0.36, r * 0.06, -lx * 0.8, r * 0.34, r * 0.96);
-    sssGrad.addColorStop(0, 'rgba(183, 211, 242, 0.28)');
-    sssGrad.addColorStop(0.6, 'rgba(207, 227, 248, 0.10)');
+    sssGrad.addColorStop(0, 'rgba(176, 206, 240, 0.32)');
+    sssGrad.addColorStop(0.6, 'rgba(207, 227, 248, 0.12)');
     sssGrad.addColorStop(1, 'rgba(207, 227, 248, 0)');
     ctx.fillStyle = sssGrad;
+    ctx.fillRect(-r * 1.4, -r * 1.4, r * 2.8, r * 2.8);
+
+    // 背光侧柔和冷冰蓝 Rim Light 轮廓反光（强化球面圆润立体感）
+    const rimSide = effLightDir >= 0 ? -1 : 1;
+    const rimBounce = ctx.createRadialGradient(
+      rimSide * r * 0.88,
+      -r * 0.08,
+      r * 0.05,
+      rimSide * r * 0.72,
+      0,
+      r * 0.62
+    );
+    rimBounce.addColorStop(0, 'rgba(224, 243, 255, 0.44)');
+    rimBounce.addColorStop(0.6, 'rgba(205, 232, 255, 0.14)');
+    rimBounce.addColorStop(1, 'rgba(205, 232, 255, 0)');
+    ctx.fillStyle = rimBounce;
     ctx.fillRect(-r * 1.4, -r * 1.4, r * 2.8, r * 2.8);
 
     // 极轻盈细腻粉雪微晶纹理（低透明度保通透，彻底去除重暗噪点！）
@@ -6720,6 +7041,68 @@ export class SnowmanSystem {
   }
 
   /** 渲染地面/窗顶停留、空中飘落及玩家手里抓起的手绘小树枝（支持按层过滤防双绘） */
+  private drawSingleFallenBranch(
+    ctx: CanvasRenderingContext2D,
+    br: FallenBranch,
+    timeSec: number,
+    heightmap: SnowHeightmap,
+    obstacles: ObstacleRect[]
+  ): void {
+    const pos = this.resolveBranchPosition(br, heightmap, obstacles);
+    const isHovered = this.hoveredBranchId === br.id && !this.draggingBranchId;
+    const isDragged = this.draggingBranchId === br.id;
+    const shimmer = 0.55 + 0.45 * Math.sin(timeSec * 2.6 + br.glowPhase);
+
+    ctx.save();
+    ctx.translate(pos.x, pos.y);
+
+    if (br.state === 'grounded') {
+      ctx.fillStyle = 'rgba(20, 18, 28, 0.36)';
+      ctx.beginPath();
+      ctx.ellipse(0, 4, br.length * 0.48, 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      drawOpticalGlow(
+        ctx,
+        0,
+        0,
+        isHovered ? 30 : 18,
+        isHovered ? '#ffe28a' : '#ffcf70',
+        isHovered ? 0.65 : 0.24 * shimmer,
+        isHovered
+      );
+    } else if (isDragged || br.state === 'flying') {
+      drawOpticalGlow(ctx, 0, 0, 26, '#ffe599', 0.48, false);
+    }
+
+    ctx.rotate(br.angle);
+    if (isHovered || isDragged) {
+      ctx.scale(1.16, 1.16);
+    }
+    this.drawBranchGlyph(ctx, br.style, br.length, 1);
+    ctx.restore();
+
+    if (isHovered) {
+      ctx.save();
+      ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      const tip =
+        this.items.length > 0
+          ? `🌿 拖给雪人做手臂（双击自动飞装）`
+          : `🌿 ${BRANCH_STYLE_LABEL[br.style]}（堆好雪人后拖去装手臂）`;
+      const tw = ctx.measureText(tip).width + 16;
+      ctx.fillStyle = 'rgba(14, 22, 30, 0.84)';
+      ctx.strokeStyle = 'rgba(255, 220, 145, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pos.x - tw * 0.5, pos.y - 34, tw, 22, 11);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fff3d4';
+      ctx.fillText(tip, pos.x, pos.y - 19);
+      ctx.restore();
+    }
+  }
+
   private renderFallenBranches(
     ctx: CanvasRenderingContext2D,
     timeSec: number,
@@ -6733,59 +7116,7 @@ export class SnowmanSystem {
           br.state === 'grounded' && br.anchorMode === 'window' ? 'window' : 'ground';
         if (brLayer !== layer) continue;
       }
-      const pos = this.resolveBranchPosition(br, heightmap, obstacles);
-      const isHovered = this.hoveredBranchId === br.id && !this.draggingBranchId;
-      const isDragged = this.draggingBranchId === br.id;
-      const shimmer = 0.55 + 0.45 * Math.sin(timeSec * 2.6 + br.glowPhase);
-
-      ctx.save();
-      ctx.translate(pos.x, pos.y);
-
-      if (br.state === 'grounded') {
-        ctx.fillStyle = 'rgba(20, 18, 28, 0.36)';
-        ctx.beginPath();
-        ctx.ellipse(0, 4, br.length * 0.48, 4.2, 0, 0, Math.PI * 2);
-        ctx.fill();
-        drawOpticalGlow(
-          ctx,
-          0,
-          0,
-          isHovered ? 30 : 18,
-          isHovered ? '#ffe28a' : '#ffcf70',
-          isHovered ? 0.65 : 0.24 * shimmer,
-          isHovered
-        );
-      } else if (isDragged || br.state === 'flying') {
-        drawOpticalGlow(ctx, 0, 0, 26, '#ffe599', 0.48, false);
-      }
-
-      ctx.rotate(br.angle);
-      if (isHovered || isDragged) {
-        ctx.scale(1.16, 1.16);
-      }
-      this.drawBranchGlyph(ctx, br.style, br.length, 1);
-      ctx.restore();
-
-      if (isHovered) {
-        ctx.save();
-        ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
-        ctx.textAlign = 'center';
-        const tip =
-          this.items.length > 0
-            ? `🌿 拖给雪人做手臂（双击自动飞装）`
-            : `🌿 ${BRANCH_STYLE_LABEL[br.style]}（堆好雪人后拖去装手臂）`;
-        const tw = ctx.measureText(tip).width + 16;
-        ctx.fillStyle = 'rgba(14, 22, 30, 0.84)';
-        ctx.strokeStyle = 'rgba(255, 220, 145, 0.55)';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.roundRect(pos.x - tw * 0.5, pos.y - 34, tw, 22, 11);
-        ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = '#fff3d4';
-        ctx.fillText(tip, pos.x, pos.y - 19);
-        ctx.restore();
-      }
+      this.drawSingleFallenBranch(ctx, br, timeSec, heightmap, obstacles);
     }
   }
 
@@ -7054,17 +7385,18 @@ export class SnowmanSystem {
     }
 
     if (m.is3) {
-      // 躯干压在底座上的柔淡冰蓝接触 AO
+      // 2.5D 双层球间雪窝咬合 AO（外层柔冰蓝 + 接缝高密度接触影，凸显雪球叠压立体厚度）
       ctx.save();
       const midAoY = m.torsoCy + m.mr * dna.midContour.scaleY * 0.72;
-      const midAoRx = m.mr * dna.midContour.scaleX * 0.86;
+      const midAoRx = m.mr * dna.midContour.scaleX * 0.92;
       const midAo = ctx.createRadialGradient(m.torsoCx, midAoY, 1, m.torsoCx, midAoY, midAoRx);
-      midAo.addColorStop(0, 'rgba(130, 170, 214, 0.30)');
-      midAo.addColorStop(0.6, 'rgba(168, 200, 236, 0.14)');
+      midAo.addColorStop(0, 'rgba(64, 100, 148, 0.36)');
+      midAo.addColorStop(0.45, 'rgba(118, 158, 206, 0.22)');
+      midAo.addColorStop(0.78, 'rgba(168, 200, 236, 0.08)');
       midAo.addColorStop(1, 'rgba(207, 227, 248, 0)');
       ctx.fillStyle = midAo;
       ctx.beginPath();
-      ctx.ellipse(m.torsoCx, midAoY, midAoRx, Math.max(3.5, m.mr * 0.25), 0, 0, Math.PI * 2);
+      ctx.ellipse(m.torsoCx, midAoY + 0.5, midAoRx, Math.max(4.0, m.mr * 0.27), 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
@@ -7085,17 +7417,17 @@ export class SnowmanSystem {
     // 3. 个性化胸口纽扣（煤球 / 迷你松果 / 暖木纽扣）
     this.drawButtons(ctx, dna, m.torsoCx, m.torsoCy, m.torsoR);
 
-    // 4. 头部与躯干之间的柔淡冰蓝接触 AO + 随风飘动的多风格毛线围巾
+    // 4. 头部与躯干之间的双层立体咬合雪窝 AO + 围巾下方胸口投影
     const neckY = m.headCy + m.hr * dna.headContour.scaleY * 0.78;
     ctx.save();
-    const neckAoRx = m.hr * 0.9;
-    const neckAo = ctx.createRadialGradient(m.headCx, neckY + 2, 1, m.headCx, neckY + 2, neckAoRx);
-    neckAo.addColorStop(0, 'rgba(130, 170, 214, 0.28)');
-    neckAo.addColorStop(0.65, 'rgba(168, 200, 236, 0.12)');
+    const neckAoRx = m.hr * 1.02;
+    const neckAo = ctx.createRadialGradient(m.headCx, neckY + 2.5, 1, m.headCx, neckY + 2.5, neckAoRx);
+    neckAo.addColorStop(0, 'rgba(54, 88, 136, 0.36)');
+    neckAo.addColorStop(0.48, 'rgba(116, 156, 204, 0.20)');
     neckAo.addColorStop(1, 'rgba(207, 227, 248, 0)');
     ctx.fillStyle = neckAo;
     ctx.beginPath();
-    ctx.ellipse(m.headCx, neckY + 2, neckAoRx, Math.max(3, m.hr * 0.24), 0, 0, Math.PI * 2);
+    ctx.ellipse(m.headCx, neckY + 2.8, neckAoRx, Math.max(3.6, m.hr * 0.28), 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
@@ -7106,7 +7438,7 @@ export class SnowmanSystem {
       this.drawLiveSnowballOrb(ctx, sx, sy, 4.6);
     }
 
-    // 5. 独立微歪头的有机雪人头部 + 五官 + 立体帽饰
+    // 5. 独立微歪头的有机雪人头部 + 五官 + 帽檐额头立体投影 + 立体帽饰
     const liveHeadTilt =
       dna.headTilt + Math.sin(timeSec * (dna.breatheFreq * 0.72) + dna.breathePhase) * 0.032;
     ctx.save();
@@ -7114,6 +7446,22 @@ export class SnowmanSystem {
     ctx.rotate(liveHeadTilt);
 
     this.drawOrganicSnowball(ctx, 0, 0, m.hr, dna.headContour, 0, timeSec, dna.lightDirX, false, 0);
+
+    // 帽檐/针织帽压在额头上的柔和 2.5D 立体投影（让帽子自然扣在雪球头上）
+    if (hat !== 'none' && hat !== 'earmuffs') {
+      ctx.save();
+      const brimY = -m.hr * dna.headContour.scaleY * 0.66;
+      const brimShadow = ctx.createRadialGradient(0, brimY, 1, 0, brimY + 1, m.hr * 0.92);
+      brimShadow.addColorStop(0, 'rgba(52, 84, 132, 0.28)');
+      brimShadow.addColorStop(0.65, 'rgba(98, 138, 188, 0.12)');
+      brimShadow.addColorStop(1, 'rgba(183, 211, 242, 0)');
+      ctx.fillStyle = brimShadow;
+      ctx.beginPath();
+      ctx.ellipse(0, brimY + 1.5, m.hr * 0.88, Math.max(2.6, m.hr * 0.24), dna.hatTilt * 0.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
     this.drawFace(ctx, rt, m.hr);
     this.drawHat(ctx, hat, dna, 0, -m.hr * dna.headContour.scaleY * 0.82, m.hr, timeSec, rt.wobble);
     ctx.restore();
@@ -7410,18 +7758,22 @@ export class SnowmanSystem {
       }
     }
 
-    // 写实天然碎煤石/鹅卵石压入雪面的微凹暗影（让眼睛和嘴像真实按进雪球里的黑炭石！）
+    // 写实天然碎煤石/鹅卵石压入雪面的微凹暗影 + 双高光黑宝石光泽（让眼睛灵动立体的嵌进纯白雪球里！）
     const drawCoalPebble = (px: number, py: number, pr: number, tilt: number, highlight = true) => {
       ctx.save();
       ctx.translate(px, py);
       ctx.rotate(tilt);
       // 雪窝微凹影
-      ctx.fillStyle = 'rgba(42, 44, 68, 0.34)';
+      ctx.fillStyle = 'rgba(48, 72, 112, 0.36)';
       ctx.beginPath();
-      ctx.ellipse(-pr * 0.22, pr * 0.28, pr * 1.18, pr * 1.05, 0, 0, Math.PI * 2);
+      ctx.ellipse(-pr * 0.16, pr * 0.28, pr * 1.24, pr * 1.08, 0, 0, Math.PI * 2);
       ctx.fill();
-      // 不规则哑光天然煤石多面体
-      ctx.fillStyle = '#191d26';
+      // 3D 球面微光泽黑煤石
+      const coalGrad = ctx.createRadialGradient(-pr * 0.28, -pr * 0.3, pr * 0.08, 0, 0, pr * 1.15);
+      coalGrad.addColorStop(0, '#363f52');
+      coalGrad.addColorStop(0.55, '#191f2c');
+      coalGrad.addColorStop(1, '#0d111a');
+      ctx.fillStyle = coalGrad;
       ctx.beginPath();
       ctx.moveTo(-pr * 0.95, -pr * 0.2);
       ctx.quadraticCurveTo(-pr * 0.5, -pr * 1.08, pr * 0.4, -pr * 0.88);
@@ -7430,9 +7782,15 @@ export class SnowmanSystem {
       ctx.closePath();
       ctx.fill();
       if (highlight) {
-        ctx.fillStyle = isWarmTownFace ? 'rgba(255, 234, 198, 0.42)' : 'rgba(232, 244, 255, 0.52)';
+        // 主暖白高光点
+        ctx.fillStyle = isWarmTownFace ? 'rgba(255, 246, 224, 0.86)' : 'rgba(255, 255, 255, 0.88)';
         ctx.beginPath();
-        ctx.arc(pr * 0.24, -pr * 0.26, pr * 0.28, 0, Math.PI * 2);
+        ctx.arc(-pr * 0.24, -pr * 0.28, pr * 0.34, 0, Math.PI * 2);
+        ctx.fill();
+        // 对角冷冰蓝微反光点
+        ctx.fillStyle = 'rgba(198, 232, 255, 0.52)';
+        ctx.beginPath();
+        ctx.arc(pr * 0.32, pr * 0.26, pr * 0.17, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -7524,34 +7882,49 @@ export class SnowmanSystem {
       }
     }
 
-    // 3. 立体微曲自然偏转胡萝卜鼻（支持左/右朝向 + 俏皮上扬角 + 雪面投影 + 植物纹理）
+    // 3. 2.5D 立体微曲自然偏转胡萝卜鼻（入雪根窝 AO + 脸颊投影 + 3D 圆柱渐变 + 亮顶脊高光 + 植物节纹）
     ctx.save();
     ctx.translate(0, hr * 0.04);
     const noseLen = hr * dna.noseLenRatio;
     const noseThick = hr * dna.noseThickRatio;
 
-    // 鼻下柔和冷蓝投影
-    ctx.save();
-    ctx.rotate(dna.noseDir * dna.nosePitch + 0.14 * dna.noseDir);
-    ctx.fillStyle = 'rgba(42, 72, 108, 0.28)';
+    // 鼻根按入纯白雪球的小雪窝 AO + 鼻下柔和冷蓝投影
+    ctx.fillStyle = 'rgba(54, 86, 132, 0.32)';
     ctx.beginPath();
-    ctx.ellipse(dna.noseDir * noseLen * 0.42, noseThick * 0.72, noseLen * 0.48, noseThick * 0.42, 0, 0, Math.PI * 2);
+    ctx.ellipse(-dna.noseDir * 0.6, 0.8, noseThick * 0.62, noseThick * 0.72, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.rotate(dna.noseDir * dna.nosePitch + 0.16 * dna.noseDir);
+    ctx.fillStyle = 'rgba(42, 72, 114, 0.30)';
+    ctx.beginPath();
+    ctx.ellipse(dna.noseDir * noseLen * 0.44, noseThick * 0.74, noseLen * 0.5, noseThick * 0.44, 0, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
     ctx.rotate(dna.noseDir * dna.nosePitch);
     ctx.scale(dna.noseDir, 1);
-    const carrotGrad = ctx.createLinearGradient(0, -noseThick, 0, noseThick);
-    carrotGrad.addColorStop(0, '#f49342');
-    carrotGrad.addColorStop(0.52, '#c85b1e');
-    carrotGrad.addColorStop(1, '#752d0b');
+    const carrotGrad = ctx.createLinearGradient(0, -noseThick * 0.85, 0, noseThick * 0.85);
+    carrotGrad.addColorStop(0, '#ffba66');
+    carrotGrad.addColorStop(0.28, '#f58833');
+    carrotGrad.addColorStop(0.68, '#d45c1b');
+    carrotGrad.addColorStop(1, '#7d2e0c');
     ctx.fillStyle = carrotGrad;
     ctx.beginPath();
-    ctx.moveTo(-1, -noseThick * 0.62);
-    ctx.quadraticCurveTo(noseLen * 0.55, -noseThick * 0.45, noseLen, -noseThick * 0.06);
-    ctx.quadraticCurveTo(noseLen * 0.55, noseThick * 0.55, -1, noseThick * 0.62);
+    ctx.moveTo(-1, -noseThick * 0.64);
+    ctx.quadraticCurveTo(noseLen * 0.55, -noseThick * 0.46, noseLen, -noseThick * 0.06);
+    ctx.quadraticCurveTo(noseLen * 0.55, noseThick * 0.56, -1, noseThick * 0.64);
     ctx.closePath();
     ctx.fill();
+
+    // 顶脊柔和亮高光弧（微缩手办立体光泽）
+    ctx.strokeStyle = 'rgba(255, 232, 186, 0.72)';
+    ctx.lineWidth = Math.max(0.9, noseThick * 0.24);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(noseLen * 0.08, -noseThick * 0.34);
+    ctx.quadraticCurveTo(noseLen * 0.46, -noseThick * 0.26, noseLen * 0.82, -noseThick * 0.08);
+    ctx.stroke();
 
     // 细腻胡萝卜节纹
     ctx.strokeStyle = 'rgba(92, 34, 10, 0.42)';

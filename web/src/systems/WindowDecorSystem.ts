@@ -2,6 +2,12 @@ import type { SoundEngine } from '../audio/SoundEngine';
 import type { ObstacleRect, WindowDecorStyle } from '../types';
 import { getBrushedBrassPattern } from '../utils/MaterialTextures';
 import { drawOpticalGlow, getSharedSceneLighting } from '../utils/OpticalLights';
+import {
+  isPointOccludedByUpperWindow,
+  isWindowObstacle,
+  sortWindowsBackToFront,
+  withWindowOcclusionClip,
+} from '../utils/WindowOcclusion';
 import { getSharedPhotoPineBank } from './PhotoPineBoughs';
 
 export type { WindowDecorStyle };
@@ -133,6 +139,7 @@ interface DecorSpark {
   maxLife: number;
   color: string;
   r: number;
+  sourceWindowId?: string;
 }
 
 interface WindowDecorRuntime {
@@ -189,6 +196,7 @@ export class WindowDecorSystem {
   private cornerOrnamentsEnabled = true;
 
   private windows = new Map<string, WindowDecorRuntime>();
+  private lastObstacles: ObstacleRect[] = [];
   private sparks: DecorSpark[] = [];
 
   constructor(width: number, height: number, options?: WindowDecorOptions) {
@@ -236,6 +244,7 @@ export class WindowDecorSystem {
 
   public clear(): void {
     this.windows.clear();
+    this.lastObstacles = [];
     this.sparks.length = 0;
   }
 
@@ -340,7 +349,7 @@ export class WindowDecorSystem {
 
   /** 判断某障碍物矩形是否为适合装饰的可见软件窗口（含最大化/贴顶窗口，剔除极小工具窗与离屏窗） */
   private isEligibleWindow(obs: ObstacleRect): boolean {
-    if (obs.kind !== 'window') return false;
+    if (!isWindowObstacle(obs)) return false;
     if (obs.width < MIN_DECOR_WIDTH || obs.height < MIN_DECOR_HEIGHT) return false;
     // 若窗口顶部已完全超出可见区域，跳过以免悬空绘制
     if (obs.y > this.height - 24 || obs.y + obs.height < 24) return false;
@@ -636,6 +645,7 @@ export class WindowDecorSystem {
   ): void {
     const safeDt = Math.min(0.033, Math.max(0.001, dt));
     const nowMs = performance.now();
+    this.lastObstacles = obstacles;
 
     if (!this.enabled) {
       this.windows.clear();
@@ -754,6 +764,8 @@ export class WindowDecorSystem {
       const anchorY = metrics.anchorY;
       const usableLeft = metrics.visLeft + metrics.padX;
       const usableW = Math.max(40, metrics.visRight - metrics.padX - usableLeft);
+      const mouseAvailableForWin =
+        mouseActive && !isPointOccludedByUpperWindow(mouseX, mouseY, obs.id, obstacles);
 
       // 2. 更新每段悬链线 Verlet 物理（含非线性重力垂坠、局部负载拉扯、低频弹性惯性与鼠标轻拂）
       for (let ai = 0; ai < rt.arches.length; ai++) {
@@ -833,8 +845,8 @@ export class WindowDecorSystem {
           n.x += vx + ((windForce * 0.36 + gust + inertialFx) / Math.sqrt(n.mass)) * safeDt * safeDt;
           n.y += vy + (weightedGravity + liftWind + inertialFy) * safeDt * safeDt;
 
-          // 鼠标划过窗口彩条：轻柔拂动彩条并偶发洒下一点雪霜
-          if (mouseActive) {
+          // 鼠标划过窗口彩条：轻柔拂动彩条并偶发洒下一点雪霜（被更上层窗口遮挡时不误触）
+          if (mouseAvailableForWin) {
             const mdx = n.x - mouseX;
             const mdy = n.y - mouseY;
             const dist = Math.hypot(mdx, mdy);
@@ -946,8 +958,9 @@ export class WindowDecorSystem {
         mouseX,
         mouseY,
         mouseVx,
-        mouseActive,
+        mouseAvailableForWin,
         nowMs,
+        obs.id,
         sound
       );
       this.updateCornerOrnament(
@@ -964,8 +977,9 @@ export class WindowDecorSystem {
         mouseX,
         mouseY,
         mouseVx,
-        mouseActive,
+        mouseAvailableForWin,
         nowMs,
+        obs.id,
         sound
       );
     }
@@ -997,6 +1011,7 @@ export class WindowDecorSystem {
     mouseVx: number,
     mouseActive: boolean,
     nowMs: number,
+    windowId: string,
     sound?: SoundEngine
   ): void {
     c.x = anchorX;
@@ -1022,7 +1037,7 @@ export class WindowDecorSystem {
           if (Math.abs(impulse) > 1.1 && nowMs - c.lastRingAt > 340) {
             c.lastRingAt = nowMs;
             sound?.playBell(Math.min(0.62, Math.abs(impulse) / 10), c.side === 'left' ? 1.06 : 1.24);
-            this.spawnSparks(bobX, bobY, '#ffe599', 4);
+            this.spawnSparks(bobX, bobY, '#ffe599', 4, windowId);
           }
         }
       }
@@ -1050,28 +1065,54 @@ export class WindowDecorSystem {
     if (this.cornerOrnamentsEnabled && hasBell && Math.abs(c.omega) > 3.1 && nowMs - c.lastRingAt > 360) {
       c.lastRingAt = nowMs;
       sound?.playBell(Math.min(0.85, Math.abs(c.omega) / 8), c.side === 'left' ? 1.04 : 1.18);
-      this.spawnSparks(c.x + Math.sin(c.theta) * 14, c.y + 14, '#ffe599', 5);
+      this.spawnSparks(c.x + Math.sin(c.theta) * 14, c.y + 14, '#ffe599', 5, windowId);
     }
   }
 
-  /** 点击窗口边角圣诞挂饰，手动拨动响铃并绽放金色星尘（自动忽略落在软件窗口右上角控制按钮保护区的点击） */
+  /** 点击窗口边角圣诞挂饰，手动拨动响铃并绽放金色星尘（自动忽略右上角控制按钮保护区与被上层窗口遮挡的下层角饰） */
   public tryClick(x: number, y: number, sound?: SoundEngine): boolean {
     if (!this.enabled || !this.cornerOrnamentsEnabled) return false;
+
+    const effectiveObstacles = this.buildEffectiveObstacles(this.lastObstacles);
+    const orderedRuntimes: WindowDecorRuntime[] = [];
+    const seenIds = new Set<string>();
+    const backToFront = sortWindowsBackToFront(effectiveObstacles);
+    for (let i = backToFront.length - 1; i >= 0; i--) {
+      const rt = this.windows.get(backToFront[i].id);
+      if (rt) {
+        orderedRuntimes.push(rt);
+        seenIds.add(rt.id);
+      }
+    }
     for (const rt of this.windows.values()) {
+      if (!seenIds.has(rt.id)) orderedRuntimes.push(rt);
+    }
+
+    for (const rt of orderedRuntimes) {
+      if (isPointOccludedByUpperWindow(x, y, rt.id, effectiveObstacles)) {
+        continue;
+      }
       if (this.isPointInCaptionButtons(rt.rect, x, y)) {
         return false;
       }
     }
-    for (const rt of this.windows.values()) {
+
+    for (const rt of orderedRuntimes) {
+      if (isPointOccludedByUpperWindow(x, y, rt.id, effectiveObstacles)) {
+        continue;
+      }
       for (const c of [rt.leftCorner, rt.rightCorner]) {
         const hitX = c.x + Math.sin(c.theta) * 12;
         const hitY = c.y + 12;
+        if (isPointOccludedByUpperWindow(hitX, hitY, rt.id, effectiveObstacles)) {
+          continue;
+        }
         if (Math.hypot(x - hitX, y - hitY) <= 24) {
           const dir = x < hitX ? 1 : -1;
           c.omega += dir * 7.4;
           c.subOmega += dir * 9.2;
           sound?.playBell(0.88, c.side === 'left' ? 1.0 : 1.16);
-          this.spawnSparks(hitX, hitY, '#ffe285', 8);
+          this.spawnSparks(hitX, hitY, '#ffe285', 8, rt.id);
           return true;
         }
       }
@@ -1079,7 +1120,35 @@ export class WindowDecorSystem {
     return false;
   }
 
-  private spawnSparks(x: number, y: number, color: string, count: number): void {
+  /** 将最新前馈视觉窗位合并进障碍物数组（保留原始顺序与 zIndex），保证高速拖窗时裁剪边与窗框零缝隙对齐 */
+  private buildEffectiveObstacles(obstacles: ObstacleRect[]): ObstacleRect[] {
+    if (!obstacles || obstacles.length === 0) return [];
+    const merged: ObstacleRect[] = new Array(obstacles.length);
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      const rt = this.windows.get(obs.id);
+      if (rt) {
+        merged[i] = {
+          ...obs,
+          x: rt.rect.x,
+          y: rt.rect.y,
+          width: rt.rect.width,
+          height: rt.rect.height,
+        };
+      } else {
+        merged[i] = obs;
+      }
+    }
+    return merged;
+  }
+
+  private spawnSparks(
+    x: number,
+    y: number,
+    color: string,
+    count: number,
+    sourceWindowId?: string
+  ): void {
     for (let i = 0; i < count; i++) {
       if (this.sparks.length > 90) break;
       const ang = Math.random() * Math.PI * 2;
@@ -1093,6 +1162,7 @@ export class WindowDecorSystem {
         maxLife: 0.42 + Math.random() * 0.32,
         color,
         r: 1.5 + Math.random() * 1.2,
+        sourceWindowId,
       });
     }
   }
@@ -1131,63 +1201,78 @@ export class WindowDecorSystem {
   public render(ctx: CanvasRenderingContext2D, timeSec: number, obstacles?: ObstacleRect[]): void {
     if (!this.enabled || this.windows.size === 0) return;
 
-    // 按当前障碍物列表顺序绘制，保持与窗口层级一致
+    const rawObstacles = obstacles && obstacles.length > 0 ? obstacles : this.lastObstacles;
+    const effectiveObstacles = this.buildEffectiveObstacles(rawObstacles);
+
+    // 严格按 Z-order 画家算法从底到顶排序绘制（最底层先画，最顶层最后画）
     const renderList: WindowDecorRuntime[] = [];
-    if (obstacles && obstacles.length > 0) {
-      for (const obs of obstacles) {
-        const rt = this.windows.get(obs.id);
-        if (rt) renderList.push(rt);
+    const seenIds = new Set<string>();
+    const backToFront = sortWindowsBackToFront(effectiveObstacles);
+    for (let i = 0; i < backToFront.length; i++) {
+      const rt = this.windows.get(backToFront[i].id);
+      if (rt) {
+        renderList.push(rt);
+        seenIds.add(rt.id);
       }
-    } else {
-      for (const rt of this.windows.values()) renderList.push(rt);
+    }
+    for (const rt of this.windows.values()) {
+      if (!seenIds.has(rt.id)) renderList.push(rt);
     }
 
     ctx.save();
     for (const rt of renderList) {
-      const isFg = Boolean(rt.rect.isForeground);
-      const glowBoost = isFg ? 1.08 : 0.92;
-      const cornerScale = Math.max(0.72, Math.min(1.04, rt.rect.width / 380));
+      withWindowOcclusionClip(ctx, this.width, this.height, rt.id, effectiveObstacles, () => {
+        const isFg = Boolean(rt.rect.isForeground);
+        const glowBoost = isFg ? 1.08 : 0.92;
+        const cornerScale = Math.max(0.72, Math.min(1.04, rt.rect.width / 380));
 
-      // 1. 绘制窗口顶边多段物理悬链线彩条与暖光微灯串
-      for (let ai = 0; ai < rt.arches.length; ai++) {
-        const arch = rt.arches[ai];
-        this.renderArch(ctx, arch, timeSec, rt.seed + ai * 2.3, glowBoost);
-        // 绘制两端挂点的受力拉环与切线紧绷绑丝（凸显“彩条有重量，正拉着两端挂钩自然下坠”）
-        this.drawAnchorTensionPin(ctx, arch, 'left');
-        this.drawAnchorTensionPin(ctx, arch, 'right');
-      }
-
-      // 2. 绘制多拱交界处的承重黄铜挂扣与小红丝绒结（2 拱/3 拱时的精致承重过渡扣）
-      if (rt.arches.length > 1) {
-        for (let ai = 0; ai < rt.arches.length - 1; ai++) {
-          const joint = rt.arches[ai].nodes[rt.arches[ai].nodes.length - 1];
-          this.drawMiniJointBow(ctx, joint.x, joint.y + 1, cornerScale * 0.84);
+        // 1. 绘制窗口顶边多段物理悬链线彩条与暖光微灯串
+        for (let ai = 0; ai < rt.arches.length; ai++) {
+          const arch = rt.arches[ai];
+          this.renderArch(ctx, arch, timeSec, rt.seed + ai * 2.3, glowBoost);
+          // 绘制两端挂点的受力拉环与切线紧绷绑丝（凸显“彩条有重量，正拉着两端挂钩自然下坠”）
+          this.drawAnchorTensionPin(ctx, arch, 'left');
+          this.drawAnchorTensionPin(ctx, arch, 'right');
         }
-      }
 
-      // 3. 绘制窗口左上/右上边角立体物理挂饰
-      if (this.cornerOrnamentsEnabled) {
-        this.drawCornerOrnament(
-          ctx,
-          rt.leftCorner,
-          this.getCornerKind('left'),
-          cornerScale,
-          timeSec,
-          glowBoost
-        );
-        this.drawCornerOrnament(
-          ctx,
-          rt.rightCorner,
-          this.getCornerKind('right'),
-          cornerScale,
-          timeSec,
-          glowBoost
-        );
-      }
+        // 2. 绘制多拱交界处的承重黄铜挂扣与小红丝绒结（2 拱/3 拱时的精致承重过渡扣）
+        if (rt.arches.length > 1) {
+          for (let ai = 0; ai < rt.arches.length - 1; ai++) {
+            const joint = rt.arches[ai].nodes[rt.arches[ai].nodes.length - 1];
+            this.drawMiniJointBow(ctx, joint.x, joint.y + 1, cornerScale * 0.84);
+          }
+        }
+
+        // 3. 绘制窗口左上/右上边角立体物理挂饰
+        if (this.cornerOrnamentsEnabled) {
+          this.drawCornerOrnament(
+            ctx,
+            rt.leftCorner,
+            this.getCornerKind('left'),
+            cornerScale,
+            timeSec,
+            glowBoost
+          );
+          this.drawCornerOrnament(
+            ctx,
+            rt.rightCorner,
+            this.getCornerKind('right'),
+            cornerScale,
+            timeSec,
+            glowBoost
+          );
+        }
+      });
     }
 
-    // 4. 绘制拨动铃铛/关闭窗口逸出的金色星尘
+    // 4. 绘制拨动铃铛/关闭窗口逸出的金色星尘（自动跳过被更上层窗口遮挡的星尘）
     for (const s of this.sparks) {
+      if (
+        s.sourceWindowId &&
+        isPointOccludedByUpperWindow(s.x, s.y, s.sourceWindowId, effectiveObstacles)
+      ) {
+        continue;
+      }
       const fade = Math.max(0, 1 - s.life / s.maxLife);
       ctx.globalAlpha = fade;
       ctx.fillStyle = s.color;

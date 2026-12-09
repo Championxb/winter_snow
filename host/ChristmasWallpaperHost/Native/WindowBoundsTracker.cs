@@ -43,6 +43,13 @@ internal sealed class WindowBoundsTracker
         "NotifyIconOverflowWindow",
         "TaskListThumbnailWnd",
         "Xaml_WindowedPopupClass",
+        "EdgeUiInputTopWndClass",
+        "EdgeUiInputWndClass",
+        "DummyDWMListenerWindow",
+        "Windows.UI.Input.InputSite.WindowClass",
+        "MultitaskingViewFrame",
+        "Shell_CharmWindow",
+        "ApplicationManager_ImmersiveShellWindow",
     };
 
     private sealed class TrackState
@@ -298,7 +305,7 @@ internal sealed class WindowBoundsTracker
 
         int w = rect.Width;
         int h = rect.Height;
-        if (w < 120 || h < 64) return false;
+        if (w < 96 || h < 52) return false;
 
         var physRect = new Rectangle(rect.Left, rect.Top, w, h);
         bool isMaximized = Win32Interop.IsZoomed(movingHwnd)
@@ -309,9 +316,21 @@ internal sealed class WindowBoundsTracker
 
         Rectangle clipArea = isMaximized ? screen.WorkingArea : screen.Bounds;
         Rectangle visibleOnScreen = Rectangle.Intersect(clipArea, physRect);
-        if (visibleOnScreen.Width < 80 || visibleOnScreen.Height < 48)
+        if (visibleOnScreen.Width < 72 || visibleOnScreen.Height < 44)
         {
             return false;
+        }
+
+        // 检查实时前景窗口：若前台已切换至本屏缓存中另一个非前景窗口，立刻回退全量路径以防 Z-order 倒挂！
+        IntPtr fgHwnd = Win32Interop.GetForegroundWindow();
+        bool isMovingFg = movingHwnd == fgHwnd;
+        if (!isMovingFg && fgHwnd != IntPtr.Zero)
+        {
+            string fgId = $"win-{fgHwnd.ToInt64()}";
+            if (idxMap.TryGetValue(fgId, out int fgIdx) && fgIdx >= 0 && fgIdx < cachedList.Count && !cachedList[fgIdx].isForeground)
+            {
+                return false;
+            }
         }
 
         double invDpi = dpiScale > 0.1 ? 1.0 / dpiScale : 1.0;
@@ -347,6 +366,7 @@ internal sealed class WindowBoundsTracker
             height = Math.Round(visibleOnScreen.Height * invDpi, 1),
             vx = Math.Round(vx, 1),
             vy = Math.Round(vy, 1),
+            isForeground = isMovingFg,
         };
 
         if (_physicalScreenCache.TryGetValue(screen.DeviceName, out var physList) && idx < physList.Count)
@@ -358,6 +378,67 @@ internal sealed class WindowBoundsTracker
                 DpiScale = winDpi,
                 IsMaximized = isMaximized,
             };
+
+            // 关键防穿模：当底层窗口刚被点到前台并拖动时，快路径立即将其在缓存与物理快照中的 Z-order 提到顶层（严格尊重 WS_EX_TOPMOST 置顶窗顺序），
+            // 彻底杜绝 220ms 窗口期内旧 zIndex 倒挂导致下层窗的雪穿模盖在被拖顶层窗上！
+            int targetIdx = idx;
+            if (isMovingFg && idx > 0 && physList.Count == cachedList.Count)
+            {
+                bool movingIsTopMost = (Win32Interop.GetWindowLongPtr(movingHwnd, Win32Interop.GWL_EXSTYLE).ToInt64() & Win32Interop.WS_EX_TOPMOST) != 0;
+                if (movingIsTopMost)
+                {
+                    targetIdx = 0;
+                }
+                else
+                {
+                    targetIdx = 0;
+                    while (targetIdx < idx)
+                    {
+                        long otherEx = Win32Interop.GetWindowLongPtr(physList[targetIdx].Hwnd, Win32Interop.GWL_EXSTYLE).ToInt64();
+                        if ((otherEx & Win32Interop.WS_EX_TOPMOST) == 0)
+                        {
+                            break;
+                        }
+                        targetIdx++;
+                    }
+                }
+            }
+
+            if (targetIdx < idx && physList.Count == cachedList.Count)
+            {
+                var movedObs = cachedList[idx];
+                cachedList.RemoveAt(idx);
+                cachedList.Insert(targetIdx, movedObs);
+
+                var movedPhys = physList[idx];
+                physList.RemoveAt(idx);
+                physList.Insert(targetIdx, movedPhys);
+
+                int total = cachedList.Count;
+                idxMap.Clear();
+                for (int i = 0; i < total; i++)
+                {
+                    bool itemIsFg = physList[i].Hwnd == fgHwnd;
+                    cachedList[i] = cachedList[i] with
+                    {
+                        zIndex = total - i,
+                        isForeground = itemIsFg,
+                    };
+                    idxMap[cachedList[i].id] = i;
+                }
+            }
+            else if (physList.Count == cachedList.Count)
+            {
+                for (int i = 0; i < cachedList.Count; i++)
+                {
+                    bool itemIsFg = physList[i].Hwnd == fgHwnd;
+                    if (cachedList[i].isForeground != itemIsFg)
+                    {
+                        cachedList[i] = cachedList[i] with { isForeground = itemIsFg };
+                    }
+                }
+            }
+
             PublishPhysicalSnapshot();
         }
 
@@ -395,13 +476,27 @@ internal sealed class WindowBoundsTracker
                 return true;
             }
 
+            long style = Win32Interop.GetWindowLongPtr(hwnd, Win32Interop.GWL_STYLE).ToInt64();
             long exStyle = Win32Interop.GetWindowLongPtr(hwnd, Win32Interop.GWL_EXSTYLE).ToInt64();
-            if ((exStyle & Win32Interop.WS_EX_TOOLWINDOW) != 0)
+            bool isToolWindow = (exStyle & Win32Interop.WS_EX_TOOLWINDOW) != 0;
+            bool isClickThroughGhost = (exStyle & Win32Interop.WS_EX_TRANSPARENT) != 0;
+            bool isNoActivate = (exStyle & Win32Interop.WS_EX_NOACTIVATE) != 0;
+
+            if (isClickThroughGhost)
             {
                 return true;
             }
 
             if (Win32Interop.DwmGetWindowAttribute(hwnd, Win32Interop.DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+            {
+                return true;
+            }
+
+            // 过滤 0 透明度幽灵分层窗，避免产生不可见的幽灵遮挡矩形
+            if ((exStyle & Win32Interop.WS_EX_LAYERED) != 0 &&
+                Win32Interop.GetLayeredWindowAttributes(hwnd, out uint _, out byte alpha, out uint lwaFlags) &&
+                (lwaFlags & Win32Interop.LWA_ALPHA) != 0 &&
+                alpha == 0)
             {
                 return true;
             }
@@ -426,9 +521,31 @@ internal sealed class WindowBoundsTracker
 
             int w = rect.Width;
             int h = rect.Height;
-            if (w < 120 || h < 64)
+            if (w < 96 || h < 52)
             {
                 return true;
+            }
+
+            string title = Win32Interop.GetWindowTitle(hwnd);
+            bool hasTitle = !string.IsNullOrWhiteSpace(title);
+            bool hasVisibleFrame = (style & (Win32Interop.WS_CAPTION | Win32Interop.WS_THICKFRAME | Win32Interop.WS_DLGFRAME)) != 0;
+            bool isOwnedDialog = Win32Interop.GetWindow(hwnd, Win32Interop.GW_OWNER) != IntPtr.Zero;
+
+            if (isToolWindow)
+            {
+                // 仅放行有标题且具标准边框的可见浮动工具/对话框（如查找替换、属性窗），过滤系统/托盘隐藏辅助窗
+                if (!hasTitle || !hasVisibleFrame || isNoActivate || w < 140 || h < 72)
+                {
+                    return true;
+                }
+            }
+            else if (!hasTitle)
+            {
+                // 无标题顶层窗（如无边框现代应用/弹窗/模态框）：仅在非 no-activate 且为前台、子对话框或具标准边框时纳入，防止隐形辅助窗误入
+                if (isNoActivate || (hwnd != fgHwnd && !isOwnedDialog && !hasVisibleFrame))
+                {
+                    return true;
+                }
             }
 
             var physRect = new Rectangle(rect.Left, rect.Top, w, h);
@@ -438,37 +555,25 @@ internal sealed class WindowBoundsTracker
             // 最大化窗口精确裁剪到本屏 WorkingArea（剔除 -7px 不可见系统阴影边），普通窗口裁剪到 screen.Bounds
             Rectangle clipArea = isMaximized ? screen.WorkingArea : screen.Bounds;
             Rectangle visibleOnScreen = Rectangle.Intersect(clipArea, physRect);
-            if (visibleOnScreen.Width < 80 || visibleOnScreen.Height < 48)
+            if (visibleOnScreen.Width < 72 || visibleOnScreen.Height < 44)
             {
                 return true;
             }
 
-            // Z-order 顶边遮挡检测：若该窗口顶部中央已被更高层窗口挡住，则跳过积雪与挂饰
-            var topSampleCenter = new Point(visibleOnScreen.Left + visibleOnScreen.Width / 2, visibleOnScreen.Top + 6);
-            var topSampleLeft = new Point(visibleOnScreen.Left + visibleOnScreen.Width / 4, visibleOnScreen.Top + 6);
-            var topSampleRight = new Point(visibleOnScreen.Left + (visibleOnScreen.Width * 3) / 4, visibleOnScreen.Top + 6);
-            bool fullyCoveredTop = occluders.Any(o =>
-                o.Contains(topSampleCenter) && (o.Contains(topSampleLeft) || o.Contains(topSampleRight)));
-
+            // 仅当整窗在可见工作区内 100% 被某个更高层窗口完全遮住时跳过；部分堆叠重叠的窗口必须全部保留并按精确 Z-order 上报，
+            // 供前端 WindowOcclusion 反向裁剪遮罩（clip('evenodd')）实现零像素穿模，并同时遮挡其下方更底层窗口！
+            Rectangle visibleInWorkArea = Rectangle.Intersect(screen.WorkingArea, visibleOnScreen);
+            if (visibleInWorkArea.Width < 40 || visibleInWorkArea.Height < 24)
+            {
+                return true;
+            }
+            if (occluders.Any(o => o.Contains(visibleInWorkArea)))
+            {
+                return true;
+            }
             occluders.Add(visibleOnScreen);
 
-            if (fullyCoveredTop)
-            {
-                return true;
-            }
-
-            // 允许最大化窗口与贴顶分屏窗口（y 贴齐工作区顶端），持续展示顶边雪檐、冰凌与圣诞彩条
-            if (!isMaximized && visibleOnScreen.Top < referenceBounds.Top - 16)
-            {
-                return true;
-            }
-
-            string title = Win32Interop.GetWindowTitle(hwnd);
-            if (string.IsNullOrWhiteSpace(title))
-            {
-                return true;
-            }
-
+            string displayLabel = hasTitle ? title : (string.IsNullOrWhiteSpace(cls) ? "窗口" : cls);
             string id = $"win-{hwnd.ToInt64()}";
             // 按每块屏幕独立键追踪运动学状态，避免多屏轮询同一跨屏窗口互相清零速度
             string stateKey = $"{screen.DeviceName}|{id}";
@@ -482,8 +587,8 @@ internal sealed class WindowBoundsTracker
             }
 
             double winDpi = ResolveWindowDpiScale(hwnd, screen);
-            rawMatches.Add((hwnd, id, visibleOnScreen, winDpi, title.Length > 20 ? title[..20] : title, vx, vy, hwnd == fgHwnd, isMaximized));
-            return rawMatches.Count < 14;
+            rawMatches.Add((hwnd, id, visibleOnScreen, winDpi, displayLabel.Length > 20 ? displayLabel[..20] : displayLabel, vx, vy, hwnd == fgHwnd, isMaximized));
+            return rawMatches.Count < 24;
         }, IntPtr.Zero);
 
         // 仅清理本屏已关闭窗口的状态缓存（保留其他显示器的追踪状态）

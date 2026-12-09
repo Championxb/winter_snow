@@ -1392,6 +1392,15 @@ internal sealed class WallpaperManager : IDisposable
         long nowTick = Environment.TickCount64;
         _lastWindowEventTick = nowTick;
 
+        bool isCriticalEvent =
+            eventType == Win32Interop.EVENT_SYSTEM_FOREGROUND ||
+            eventType == Win32Interop.EVENT_SYSTEM_MOVESIZESTART ||
+            eventType == Win32Interop.EVENT_SYSTEM_MOVESIZEEND ||
+            eventType == Win32Interop.EVENT_SYSTEM_MINIMIZESTART ||
+            eventType == Win32Interop.EVENT_SYSTEM_MINIMIZEEND ||
+            eventType == Win32Interop.EVENT_SYSTEM_DIALOGSTART ||
+            eventType == Win32Interop.EVENT_SYSTEM_DIALOGEND;
+
         if (eventType == Win32Interop.EVENT_SYSTEM_MOVESIZESTART)
         {
             _isExternalWindowMoving = true;
@@ -1404,7 +1413,7 @@ internal sealed class WallpaperManager : IDisposable
         {
             _isExternalWindowMoving = false;
         }
-        else if (eventType == Win32Interop.EVENT_OBJECT_LOCATIONCHANGE)
+        else if (eventType == Win32Interop.EVENT_OBJECT_LOCATIONCHANGE || isCriticalEvent)
         {
             if (_windowSyncTimer.Interval != WindowSyncIntervalActiveMs)
             {
@@ -1413,15 +1422,11 @@ internal sealed class WallpaperManager : IDisposable
         }
 
         // 4ms 最小合并间隔（原生贴合 120~240Hz 显示器）即时推送至 WebView2；
-        // 移动事件优先走单 HWND 极速快路径（<0.05ms，免跑 EnumWindows），仅在起止/前景切换或 >=220ms 时全量校对 Z 序！
+        // 前景切换/拖窗起止/最小化/弹窗事件 0ms 立即全量刷新 Z-order；
+        // 拖拽移动中走单 HWND 极速快路径（<0.05ms 且实时提升顶层 zIndex 防倒挂），每 220ms 再全量校对 Z 序！
         long nowTs = Stopwatch.GetTimestamp();
         double elapsedMs = (nowTs - _lastObstacleSyncTimestamp) * StopwatchMsPerTick;
         double sinceFullEnumMs = (nowTs - _lastFullEnumTimestamp) * StopwatchMsPerTick;
-        bool isCriticalEvent =
-            eventType == Win32Interop.EVENT_SYSTEM_MOVESIZEEND ||
-            eventType == Win32Interop.EVENT_SYSTEM_FOREGROUND ||
-            eventType == Win32Interop.EVENT_SYSTEM_MINIMIZESTART ||
-            eventType == Win32Interop.EVENT_SYSTEM_MINIMIZEEND;
 
         if (isCriticalEvent)
         {
@@ -1640,47 +1645,11 @@ internal sealed class WallpaperManager : IDisposable
             _windowTracker.ClearScreenCache(win.TargetScreen.DeviceName);
         }
 
-        win.PushObstacles(list, force);
+        // 1. 优先第一时间同步软件窗口精确 Z-order 与晃动事件到本屏伴生顶层透明特效窗（切前台/堆叠裁剪 0 延迟跟上！）
+        PushTrackedWindowsToFxOverlay(win, refBounds, effectiveScale, trackedWindows, shakes, force);
 
-        // 同步软件窗口坐标与晃动事件到本屏伴生顶层全穿透透明特效窗（按伴生窗自身物理原点精准对齐！）
-        if (_fxOverlays.TryGetValue(win.ScreenId, out var fxOverlay) && !fxOverlay.IsDisposed && fxOverlay.IsReady)
-        {
-            var fxList = new List<object>();
-            if (trackedWindows != null && trackedWindows.Count > 0)
-            {
-                Rectangle fxRef = fxOverlay.GetEffectivePhysicalBounds();
-                double fxScale = fxOverlay.GetEffectiveDpiScale();
-                if (fxRef == refBounds && Math.Abs(fxScale - effectiveScale) < 0.01)
-                {
-                    fxList.AddRange(trackedWindows);
-                }
-                else
-                {
-                    double fxInv = fxScale > 0.1 ? 1.0 / fxScale : 1.0;
-                    double ox = (refBounds.X - fxRef.X) * fxInv;
-                    double oy = (refBounds.Y - fxRef.Y) * fxInv;
-                    double scaleRatio = effectiveScale / (fxScale > 0.1 ? fxScale : 1.0);
-                    foreach (var tw in trackedWindows)
-                    {
-                        fxList.Add(tw with
-                        {
-                            x = Math.Max(0.0, Math.Round(tw.x * scaleRatio + ox, 1)),
-                            y = Math.Max(tw.isMaximized ? 2.0 : 0.0, Math.Round(tw.y * scaleRatio + oy, 1)),
-                            width = Math.Round(tw.width * scaleRatio, 1),
-                            height = Math.Round(tw.height * scaleRatio, 1),
-                        });
-                    }
-                }
-            }
-            fxOverlay.PushObstacles(fxList, force);
-            if (shakes != null && shakes.Count > 0)
-            {
-                foreach (var sh in shakes)
-                {
-                    fxOverlay.PushWindowShake(sh.ObstacleId, sh.ImpulseX);
-                }
-            }
-        }
+        // 2. 再同步给主壁纸层（含图标 + 窗口列表）
+        win.PushObstacles(list, force);
 
         if (shakes != null && shakes.Count > 0)
         {

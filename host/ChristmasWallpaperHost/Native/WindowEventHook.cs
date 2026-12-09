@@ -29,6 +29,7 @@ internal sealed class WindowEventHook : IDisposable
 
         AddHook(Win32Interop.EVENT_SYSTEM_FOREGROUND, Win32Interop.EVENT_SYSTEM_FOREGROUND, flags);
         AddHook(Win32Interop.EVENT_SYSTEM_MOVESIZESTART, Win32Interop.EVENT_SYSTEM_MOVESIZEEND, flags);
+        AddHook(Win32Interop.EVENT_SYSTEM_DIALOGSTART, Win32Interop.EVENT_SYSTEM_DIALOGEND, flags);
         AddHook(Win32Interop.EVENT_SYSTEM_MINIMIZESTART, Win32Interop.EVENT_SYSTEM_MINIMIZEEND, flags);
         AddHook(Win32Interop.EVENT_OBJECT_LOCATIONCHANGE, Win32Interop.EVENT_OBJECT_LOCATIONCHANGE, flags);
     }
@@ -57,8 +58,9 @@ internal sealed class WindowEventHook : IDisposable
 
         if (eventType == Win32Interop.EVENT_OBJECT_LOCATIONCHANGE)
         {
-            // 快速过滤非顶层子窗口
-            if (Win32Interop.GetParent(hwnd) != IntPtr.Zero) return;
+            // 用 WS_CHILD 精准过滤子控件（避免 GetParent 误过滤带 Owner 的顶层弹窗/对话框）
+            long style = Win32Interop.GetWindowLongPtr(hwnd, Win32Interop.GWL_STYLE).ToInt64();
+            if ((style & Win32Interop.WS_CHILD) != 0) return;
         }
 
         WindowChanged?.Invoke(eventType, hwnd);

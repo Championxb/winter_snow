@@ -31,6 +31,11 @@ import {
   type GiftSurpriseKind,
 } from '../systems/FireworksAndSleigh';
 import { GarlandBellSystem } from '../systems/GarlandBellSystem';
+import {
+  getOccludingWindows,
+  isPointOccludedByUpperWindow,
+  sortWindowsBackToFront,
+} from '../utils/WindowOcclusion';
 import { SnowHeightmap } from '../systems/SnowHeightmap';
 import { SnowmanSystem } from '../systems/SnowmanSystem';
 import { SnowPhysicsSystem } from '../systems/SnowPhysicsSystem';
@@ -47,7 +52,7 @@ function createSeededRandom(seed: number): () => number {
   };
 }
 
-/** 轻量可记录 2D Canvas Mock（用于验证双层渲染与视频同款洁白雪层着色） */
+/** 轻量可记录 2D Canvas Mock（用于验证双层渲染、2.5D 体积渐变、窗口 evenodd 遮挡裁剪与零 NaN） */
 interface RecordedCanvasMock {
   ctx: CanvasRenderingContext2D;
   gradientStops: string[];
@@ -56,6 +61,13 @@ interface RecordedCanvasMock {
   arcCount: number;
   ellipseCount: number;
   fillTextCount: number;
+  radialGradientCount: number;
+  linearGradientCount: number;
+  clipEvenOddCount: number;
+  clippedRects: Array<{ x: number; y: number; w: number; h: number }>;
+  saveCount: number;
+  restoreCount: number;
+  hasNaNArgs: boolean;
 }
 
 function createMockCanvasContext(): RecordedCanvasMock {
@@ -66,10 +78,27 @@ function createMockCanvasContext(): RecordedCanvasMock {
     arcCount: 0,
     ellipseCount: 0,
     fillTextCount: 0,
+    radialGradientCount: 0,
+    linearGradientCount: 0,
+    clipEvenOddCount: 0,
+    clippedRects: [],
+    saveCount: 0,
+    restoreCount: 0,
+    hasNaNArgs: false,
+  };
+
+  let pendingPathRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+  const checkFinite = (...nums: number[]) => {
+    for (const n of nums) {
+      if (typeof n === 'number' && !Number.isFinite(n)) {
+        recorder.hasNaNArgs = true;
+      }
+    }
   };
 
   const makeGrad = () => ({
-    addColorStop: (_offset: number, color: string) => {
+    addColorStop: (offset: number, color: string) => {
+      checkFinite(offset);
       recorder.gradientStops.push(color);
     },
   });
@@ -88,36 +117,57 @@ function createMockCanvasContext(): RecordedCanvasMock {
     font: '12px sans-serif',
     textAlign: 'left',
     textBaseline: 'alphabetic',
-    save: () => {},
-    restore: () => {},
-    translate: () => {},
-    rotate: () => {},
-    scale: () => {},
-    beginPath: () => {},
+    save: () => {
+      recorder.saveCount++;
+    },
+    restore: () => {
+      recorder.restoreCount++;
+    },
+    translate: (x: number, y: number) => checkFinite(x, y),
+    rotate: (a: number) => checkFinite(a),
+    scale: (x: number, y: number) => checkFinite(x, y),
+    beginPath: () => {
+      pendingPathRects = [];
+    },
     closePath: () => {},
-    moveTo: () => {},
-    lineTo: () => {},
-    quadraticCurveTo: () => {},
-    bezierCurveTo: () => {},
-    rect: () => {},
-    roundRect: () => {},
-    clip: () => {},
+    moveTo: (x: number, y: number) => checkFinite(x, y),
+    lineTo: (x: number, y: number) => checkFinite(x, y),
+    quadraticCurveTo: (cpx: number, cpy: number, x: number, y: number) => checkFinite(cpx, cpy, x, y),
+    bezierCurveTo: (cp1x: number, cp1y: number, cp2x: number, cp2y: number, x: number, y: number) =>
+      checkFinite(cp1x, cp1y, cp2x, cp2y, x, y),
+    rect: (x: number, y: number, w: number, h: number) => {
+      checkFinite(x, y, w, h);
+      pendingPathRects.push({ x, y, w, h });
+    },
+    roundRect: (x: number, y: number, w: number, h: number) => checkFinite(x, y, w, h),
+    clip: (rule?: CanvasFillRule) => {
+      if (rule === 'evenodd') {
+        recorder.clipEvenOddCount++;
+        for (const r of pendingPathRects) {
+          recorder.clippedRects.push(r);
+        }
+      }
+    },
     setLineDash: () => {},
     clearRect: () => {},
-    fillRect: () => {
+    fillRect: (x: number, y: number, w: number, h: number) => {
+      checkFinite(x, y, w, h);
       recorder.fillCount++;
     },
-    strokeRect: () => {
+    strokeRect: (x: number, y: number, w: number, h: number) => {
+      checkFinite(x, y, w, h);
       recorder.strokeCount++;
     },
     fillText: () => {
       recorder.fillTextCount++;
     },
     drawImage: () => {},
-    arc: () => {
+    arc: (x: number, y: number, r: number) => {
+      checkFinite(x, y, r);
       recorder.arcCount++;
     },
-    ellipse: () => {
+    ellipse: (x: number, y: number, rx: number, ry: number) => {
+      checkFinite(x, y, rx, ry);
       recorder.ellipseCount++;
     },
     fill: () => {
@@ -126,8 +176,16 @@ function createMockCanvasContext(): RecordedCanvasMock {
     stroke: () => {
       recorder.strokeCount++;
     },
-    createLinearGradient: () => makeGrad(),
-    createRadialGradient: () => makeGrad(),
+    createLinearGradient: (x0: number, y0: number, x1: number, y1: number) => {
+      checkFinite(x0, y0, x1, y1);
+      recorder.linearGradientCount++;
+      return makeGrad();
+    },
+    createRadialGradient: (x0: number, y0: number, r0: number, x1: number, y1: number, r1: number) => {
+      checkFinite(x0, y0, r0, x1, y1, r1);
+      recorder.radialGradientCount++;
+      return makeGrad();
+    },
     createPattern: () => null,
   } as unknown as CanvasRenderingContext2D;
 
@@ -150,6 +208,27 @@ function createMockCanvasContext(): RecordedCanvasMock {
     },
     get fillTextCount() {
       return recorder.fillTextCount;
+    },
+    get radialGradientCount() {
+      return recorder.radialGradientCount;
+    },
+    get linearGradientCount() {
+      return recorder.linearGradientCount;
+    },
+    get clipEvenOddCount() {
+      return recorder.clipEvenOddCount;
+    },
+    get clippedRects() {
+      return recorder.clippedRects;
+    },
+    get saveCount() {
+      return recorder.saveCount;
+    },
+    get restoreCount() {
+      return recorder.restoreCount;
+    },
+    get hasNaNArgs() {
+      return recorder.hasNaNArgs;
     },
   };
 }
@@ -1419,6 +1498,273 @@ describe('SnowmanSystem & Persistence 雪人原地不走动全局与单只开关
     expect(normalized.snowmen[0].stationary).toBe(true);
     expect(normalized.snowmen[1].stationary).toBe(false);
     expect(normalized.snowmen[2].stationary).toBeUndefined();
+
+    sound.dispose();
+  });
+});
+
+// ============================================================================
+// 九、第五轮三大升级：礼物砸树不消失弹开、2.5D 手办级角色渲染、多软件窗口堆叠零穿模
+// ============================================================================
+describe('第五轮核心升级：礼物砸树弹开不消失、2.5D 立体角色与多窗口堆叠零穿模', () => {
+  it('礼物盒砸中独立圣诞树后树数量严格不变且弹性摇晃，礼盒弹开落地后仍可点击开出惊喜物品', () => {
+    vi.spyOn(Math, 'random').mockImplementation(createSeededRandom(550055));
+
+    const hm = new SnowHeightmap(1280, 720);
+    const sound = new SoundEngine();
+    sound.setSettings(true, false, 0.7);
+    const trees = new ChristmasTreeSystem(1280, 720, []);
+    const fx = new FireworksAndSleigh(1280, 720);
+
+    // 在雪橇航线下方密集放置 4 棵独立圣诞树，确保空投礼盒必砸中树冠
+    const placedTrees = [
+      trees.addTree(0.28, 'lg'),
+      trees.addTree(0.45, 'lg'),
+      trees.addTree(0.62, 'lg'),
+      trees.addTree(0.76, 'lg'),
+    ];
+    expect(trees.getTrees()).toHaveLength(4);
+
+    let rustleCount = 0;
+    let chimeCount = 0;
+    const origRustle = sound.playTreeRustle.bind(sound);
+    const origChime = sound.playGiftChime.bind(sound);
+    vi.spyOn(sound, 'playTreeRustle').mockImplementation((intensity) => {
+      rustleCount++;
+      origRustle(intensity);
+    });
+    vi.spyOn(sound, 'playGiftChime').mockImplementation(() => {
+      chimeCount++;
+      origChime();
+    });
+
+    fx.summonSleigh(sound, 1);
+    let treeHitCount = 0;
+    let maxShakeVel = 0;
+    let sawTreeBouncedGift = false;
+    let clickedBouncedGift = false;
+
+    let t = 0;
+    for (let step = 0; step < 360; step++) {
+      t += 0.05;
+      trees.update(0.05, 0);
+      fx.update(0.05, t, sound, [], hm, (impact) => {
+        const hitTree = trees.findTreeAt(impact.x, impact.y, hm, impact.radius + 14);
+        if (hitTree) {
+          const dir = impact.vx !== 0 ? Math.sign(impact.vx) : impact.x >= hitTree.cx ? 1 : -1;
+          const bounced = trees.bounceTreeById(hitTree.id, dir, hm, sound);
+          expect(bounced).not.toBeNull();
+          treeHitCount++;
+          const st = trees.getTreeShakeState(hitTree.id);
+          if (st) {
+            maxShakeVel = Math.max(maxShakeVel, Math.abs(st.shakeVel));
+          }
+          return { hitObject: true, objectLabel: '圣诞树', bounceOff: true };
+        }
+        return { hitObject: false };
+      });
+
+      for (const g of fx.getGiftDebugStates()) {
+        if (g.treeBounced) {
+          sawTreeBouncedGift = true;
+          if (g.state === 'settled' && !clickedBouncedGift) {
+            let openedEv: GiftOpenEvent | null = null;
+            const ok = fx.tryClickGift(g.x, g.y, sound, (ev) => {
+              openedEv = ev;
+            });
+            expect(ok).toBe(true);
+            expect(openedEv).not.toBeNull();
+            clickedBouncedGift = true;
+          }
+        }
+      }
+    }
+
+    // 树数量严格保持 4 棵（零消失！）
+    expect(trees.getTrees()).toHaveLength(placedTrees.length);
+    expect(treeHitCount).toBeGreaterThanOrEqual(1);
+    expect(maxShakeVel).toBeGreaterThan(0.5);
+    expect(rustleCount).toBeGreaterThanOrEqual(1);
+    expect(chimeCount).toBeGreaterThanOrEqual(1);
+    expect(sawTreeBouncedGift).toBe(true);
+    expect(clickedBouncedGift).toBe(true);
+    expect(fx.getFloatingTextCount()).toBe(0);
+
+    sound.dispose();
+  });
+
+  it('2.5D 电影微缩手办级圣诞伙伴与唯一纯白立体雪人渲染采用体积渐变与双层接触影，严格零 NaN 且栈平衡', () => {
+    const hm = new SnowHeightmap(1280, 720);
+    const sound = new SoundEngine();
+    sound.setSettings(false, false, 0);
+
+    const companions = new ChristmasCompanionSystem(1280, 720);
+    const snowmen = new SnowmanSystem(1280, 720, []);
+    snowmen.spawnLiveSnowmanAt(420, hm, [], sound, 'ground');
+    snowmen.spawnLiveSnowmanAt(760, hm, [], sound, 'ground');
+
+    for (let i = 0; i < 40; i++) {
+      companions.update(0.05, hm, [], 5, sound);
+      snowmen.update(0.05, hm, [], 5, sound);
+    }
+
+    const compMock = createMockCanvasContext();
+    companions.render(compMock.ctx, 8.2);
+    expect(compMock.hasNaNArgs).toBe(false);
+    expect(compMock.saveCount).toBe(compMock.restoreCount);
+    expect(compMock.radialGradientCount).toBeGreaterThanOrEqual(30);
+    expect(compMock.linearGradientCount).toBeGreaterThanOrEqual(10);
+    expect(compMock.ellipseCount).toBeGreaterThanOrEqual(10);
+
+    const smMock = createMockCanvasContext();
+    snowmen.renderGroundLayer(smMock.ctx, hm, 8.2, false, []);
+    expect(smMock.hasNaNArgs).toBe(false);
+    expect(smMock.saveCount).toBe(smMock.restoreCount);
+    expect(smMock.radialGradientCount).toBeGreaterThanOrEqual(20);
+    expect(smMock.gradientStops.some((c) => c.toLowerCase() === '#ffffff' || c.toLowerCase() === '#fbfdff')).toBe(
+      true
+    );
+
+    sound.dispose();
+  });
+
+  it('双软件窗口部分重叠堆叠时，被覆段积雪槽位严格为 0，五大窗附着系统均调用 clip(evenodd) 挖空顶层窗且屏蔽隔窗误点击', () => {
+    const hm = new SnowHeightmap(1280, 720);
+    const sound = new SoundEngine();
+    sound.setSettings(false, false, 0);
+
+    const winBottom: ObstacleRect = {
+      id: 'win-bottom',
+      x: 180,
+      y: 220,
+      width: 420,
+      height: 250,
+      kind: 'window',
+      label: '下层窗口',
+      zIndex: 1,
+    };
+    const winTop: ObstacleRect = {
+      id: 'win-top',
+      x: 380,
+      y: 160,
+      width: 420,
+      height: 280,
+      kind: 'window',
+      label: '顶层窗口',
+      zIndex: 2,
+    };
+    const obstacles: ObstacleRect[] = [winTop, winBottom];
+
+    // 1. WindowOcclusion 工具函数契约校验
+    const sorted = sortWindowsBackToFront(obstacles);
+    expect(sorted.map((w) => w.id)).toEqual(['win-bottom', 'win-top']);
+    expect(getOccludingWindows('win-bottom', obstacles).map((w) => w.id)).toEqual(['win-top']);
+    expect(getOccludingWindows('win-top', obstacles)).toEqual([]);
+    expect(isPointOccludedByUpperWindow(460, 220, 'win-bottom', obstacles)).toBe(true);
+    expect(isPointOccludedByUpperWindow(240, 220, 'win-bottom', obstacles)).toBe(false);
+
+    // 2. SnowPhysicsSystem：被顶层窗覆盖的槽位严格清零，渲染调用 clip('evenodd') 精确挖空 win-top
+    const snow = new SnowPhysicsSystem(1280, 720);
+    snow.setObstacles(obstacles);
+    for (let x = 190; x < 590; x += 6) {
+      snow.depositOnCap(winBottom.id, x, 10);
+    }
+    for (let x = 390; x < 790; x += 6) {
+      snow.depositOnCap(winTop.id, x, 10);
+    }
+    for (let i = 0; i < 40; i++) {
+      snow.update(
+        0.08,
+        i * 0.08,
+        { ...DEFAULT_SETTINGS, snowing: false, windowSnowEnabled: true, windowIciclesEnabled: true },
+        hm,
+        0,
+        0,
+        0,
+        0,
+        false
+      );
+    }
+    // 露出的左半段有雪，被 win-top 压住的右半段严格为 0
+    expect(snow.getWindowSnowDepth(winBottom.id, 250)).toBeGreaterThan(3);
+    expect(snow.getWindowSnowDepth(winBottom.id, 460)).toBe(0);
+    expect(snow.getWindowSnowDepth(winBottom.id, 540)).toBe(0);
+
+    const hasTopCutout = (mock: RecordedCanvasMock) =>
+      mock.clippedRects.some(
+        (r) => Math.abs(r.x - winTop.x) <= 2 && Math.abs(r.w - winTop.width) <= 2 && r.h > 100
+      );
+
+    const snowMock = createMockCanvasContext();
+    snow.renderObstacleCaps(snowMock.ctx, false, true, 5.0, false);
+    expect(snowMock.clipEvenOddCount).toBeGreaterThanOrEqual(1);
+    expect(hasTopCutout(snowMock)).toBe(true);
+    expect(snowMock.hasNaNArgs).toBe(false);
+
+    // 3. WindowDecorSystem：下层窗彩条与角饰裁剪挖空顶层窗，且禁止隔窗误点下层窗铃铛
+    const decor = new WindowDecorSystem(1280, 720, {
+      enabled: true,
+      style: 'pine-garland',
+      cornerOrnamentsEnabled: true,
+    });
+    for (let i = 0; i < 20; i++) {
+      decor.update(0.03, i * 0.03, obstacles, 4, 0, 0, 0, 0, false, sound);
+    }
+    const decorMock = createMockCanvasContext();
+    decor.render(decorMock.ctx, 5.0);
+    expect(decorMock.clipEvenOddCount).toBeGreaterThanOrEqual(1);
+    expect(hasTopCutout(decorMock)).toBe(true);
+    // 点在 win-top 内部压住 win-bottom 顶边处 -> 不触发 win-bottom 彩条点击
+    expect(decor.tryClick(480, 224, sound)).toBe(false);
+
+    // 4. GarlandBellSystem：挂在下层窗的彩灯与挂饰裁剪挖空顶层窗
+    const garlands = new GarlandBellSystem(1280, 720, [], []);
+    garlands.stringAllWindows(obstacles, sound);
+    const garlandMock = createMockCanvasContext();
+    garlands.render(garlandMock.ctx, 5.0, false, obstacles);
+    expect(garlandMock.clipEvenOddCount).toBeGreaterThanOrEqual(1);
+    expect(hasTopCutout(garlandMock)).toBe(true);
+
+    // 5. SnowmanSystem：窗顶雪人渲染挖空顶层窗，且禁止在被遮挡的下层窗顶位置起球
+    const snowmen = new SnowmanSystem(1280, 720, []);
+    snowmen.setSurfaceProviders({
+      getWindowSnowY: (id, x) => snow.getCapSurfaceY(id, x),
+      getWindowSnowDepth: (id, x) => snow.getWindowSnowDepth(id, x),
+    });
+    snowmen.spawnLiveSnowmanAt(260, hm, obstacles, sound, 'window', winBottom.id);
+    const blockedSurface = snowmen.findSnowBuildSurface(
+      480,
+      winBottom.y - 6,
+      hm,
+      obstacles,
+      (id, x) => snow.getWindowSnowDepth(id, x),
+      { allowThinWindowSnow: true }
+    );
+    expect(blockedSurface?.obstacleId).not.toBe(winBottom.id);
+
+    const smWinMock = createMockCanvasContext();
+    snowmen.renderWindowLayer(smWinMock.ctx, obstacles, 5.0, false, hm);
+    expect(smWinMock.clipEvenOddCount).toBeGreaterThanOrEqual(1);
+    expect(hasTopCutout(smWinMock)).toBe(true);
+
+    // 6. ChristmasCompanionSystem：下层窗顶伙伴渲染挖空顶层窗，且跳过隔窗点击命中
+    const companions = new ChristmasCompanionSystem(1280, 720);
+    companions.setSurfaceProviders({
+      getWindowSnowY: (id, x) => snow.getCapSurfaceY(id, x),
+      getWindowSnowDepth: (id, x) => snow.getWindowSnowDepth(id, x),
+    });
+    // 手动拖一只伙伴放到 win-bottom 露出的左半段（随后移动 win-top 或在渲染层验证 clip）
+    companions.update(0.05, hm, [winBottom], 0, sound);
+    const c0 = companions.getDebugSnapshot().companions[0];
+    companions.handlePointerDown(c0.x, c0.y - 18, sound);
+    companions.handlePointerMove(260, winBottom.y - 20, sound);
+    companions.handlePointerUp(260, winBottom.y - 20, [winBottom], hm, sound);
+    companions.update(0.05, hm, obstacles, 0, sound);
+
+    const compWinMock = createMockCanvasContext();
+    companions.renderWindowLayer(compWinMock.ctx, 5.0, obstacles);
+    expect(compWinMock.clipEvenOddCount).toBeGreaterThanOrEqual(1);
+    expect(hasTopCutout(compWinMock)).toBe(true);
 
     sound.dispose();
   });

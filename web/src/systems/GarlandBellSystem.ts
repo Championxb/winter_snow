@@ -16,6 +16,15 @@ import type {
 } from '../types';
 import { getBrushedBrassPattern, getKnitWoolPattern } from '../utils/MaterialTextures';
 import { drawOpticalGlow, getSharedSceneLighting } from '../utils/OpticalLights';
+import {
+  getEffectiveWindowZ,
+  getOccludingWindows,
+  isPointOccludedByUpperWindow,
+  isWindowObstacle,
+  sortWindowsBackToFront,
+  withUpperWindowsClip,
+  withWindowOcclusionClip,
+} from '../utils/WindowOcclusion';
 import type { SnapPoint } from './BackgroundRenderer';
 import { getSharedPhotoPineBank } from './PhotoPineBoughs';
 
@@ -76,6 +85,7 @@ interface ChimeSpark {
   life: number;
   maxLife: number;
   color: string;
+  sourceWindowId?: string;
 }
 
 export interface SnapCandidate {
@@ -162,6 +172,7 @@ export class GarlandBellSystem {
   private garlands: GarlandRuntime[] = [];
   private ornaments: OrnamentRuntime[] = [];
   private sparks: ChimeSpark[] = [];
+  private lastObstacles: ObstacleRect[] = [];
   /** 窗口有界自适应前馈预测状态（与 WindowDecorSystem 同频，抵消 WebView2+DWM 跨进程 24~38ms 滞后） */
   private winLeadStates = new Map<
     string,
@@ -779,6 +790,95 @@ export class GarlandBellSystem {
     return this.resolveAnchor(o.anchor, obstacles);
   }
 
+  /** 合并最新前馈预测窗位，保证多窗高速拖动时彩灯/挂饰遮挡裁剪边缘与窗口零缝隙对齐 */
+  private buildEffectiveObstacles(obstacles: ObstacleRect[]): ObstacleRect[] {
+    if (!obstacles || obstacles.length === 0) return [];
+    const result: ObstacleRect[] = new Array(obstacles.length);
+    for (let i = 0; i < obstacles.length; i++) {
+      const obs = obstacles[i];
+      if (!isWindowObstacle(obs)) {
+        result[i] = obs;
+        continue;
+      }
+      const st = this.winLeadStates.get(obs.id);
+      if (st && (st.leadX !== 0 || st.leadY !== 0)) {
+        result[i] = { ...obs, x: obs.x + st.leadX, y: obs.y + st.leadY };
+      } else {
+        result[i] = obs;
+      }
+    }
+    return result;
+  }
+
+  /** 解析彩灯串归属的软件窗口 ID（两端挂在同一窗或单端挂窗时返回该窗口 ID） */
+  private getGarlandWindowId(g: GarlandRuntime, obstacles: ObstacleRect[]): string | undefined {
+    const isTrackedWin = (id: string | undefined): boolean =>
+      Boolean(id) && obstacles.some((o) => isWindowObstacle(o) && o.id === id);
+
+    if (g.data.attachedWindowId && isTrackedWin(g.data.attachedWindowId)) {
+      return g.data.attachedWindowId;
+    }
+    const startWin =
+      g.data.start.type === 'obstacle' && isTrackedWin(g.data.start.obstacleId)
+        ? g.data.start.obstacleId
+        : undefined;
+    const endWin =
+      g.data.end.type === 'obstacle' && isTrackedWin(g.data.end.obstacleId)
+        ? g.data.end.obstacleId
+        : undefined;
+    if (startWin && (!endWin || startWin === endWin)) return startWin;
+    if (endWin && !startWin) return endWin;
+    if (startWin && endWin) {
+      // 两端跨挂在不同软件窗口上时，归属两者中更靠顶层的窗口，仅被排在两窗之上的第三窗口遮挡
+      const total = obstacles.length;
+      const idxA = obstacles.findIndex((o) => o.id === startWin);
+      const idxB = obstacles.findIndex((o) => o.id === endWin);
+      if (idxA >= 0 && idxB >= 0) {
+        const zA = getEffectiveWindowZ(obstacles[idxA], idxA, total);
+        const zB = getEffectiveWindowZ(obstacles[idxB], idxB, total);
+        return zA > zB || (zA === zB && idxA < idxB) ? startWin : endWin;
+      }
+      return startWin;
+    }
+    return undefined;
+  }
+
+  /** 解析彩灯串需要被挖空裁剪的所有更上层软件窗口 */
+  private getGarlandOccluders(g: GarlandRuntime, obstacles: ObstacleRect[]): ObstacleRect[] {
+    const winId = this.getGarlandWindowId(g, obstacles);
+    return winId ? getOccludingWindows(winId, obstacles) : [];
+  }
+
+  /** 解析挂饰归属的软件窗口 ID（覆盖窗角挂饰、窗顶落停挂饰及挂在窗附着彩灯上的挂饰） */
+  private getOrnamentWindowId(o: OrnamentRuntime, obstacles: ObstacleRect[]): string | undefined {
+    const isTrackedWin = (id: string | undefined): boolean =>
+      Boolean(id) && obstacles.some((oRect) => isWindowObstacle(oRect) && oRect.id === id);
+
+    if (o.physicsState === 'grounded') {
+      return isTrackedWin(o.groundedObstacleId) ? o.groundedObstacleId : undefined;
+    }
+    const directId =
+      o.attachedWindowId ??
+      o.data.attachedWindowId ??
+      (o.data.anchor.type === 'obstacle' ? o.data.anchor.obstacleId : undefined);
+    if (directId && isTrackedWin(directId)) {
+      return directId;
+    }
+    if (o.data.garlandId) {
+      const parentGarland = this.garlands.find((g) => g.data.id === o.data.garlandId);
+      if (parentGarland) {
+        return this.getGarlandWindowId(parentGarland, obstacles);
+      }
+    }
+    return undefined;
+  }
+
+  /** 解析挂饰需要被挖空裁剪的所有更上层软件窗口 */
+  private getOrnamentOccluders(o: OrnamentRuntime, obstacles: ObstacleRect[]): ObstacleRect[] {
+    const winId = this.getOrnamentWindowId(o, obstacles);
+    return winId ? getOccludingWindows(winId, obstacles) : [];
+  }
+
   /** 智能磁吸点检测（支持彩灯绳索、软件窗口顶/底/右上花环角、桌面图标边缘、圣诞树、屏幕顶边） */
   public findSnapCandidate(
     x: number,
@@ -790,12 +890,14 @@ export class GarlandBellSystem {
     let best: SnapCandidate | null = null;
     let bestDist = 36;
 
-    // 1. 挂饰优先磁吸到已有彩灯绳索上
+    // 1. 挂饰优先磁吸到已有彩灯绳索上（跳过被上层窗口遮挡的绳索节点）
     if (allowGarlandSnap) {
       for (const g of this.garlands) {
         if (this.isAnchorHidden(g.data.start, obstacles) || this.isAnchorHidden(g.data.end, obstacles)) continue;
+        const gWinId = this.getGarlandWindowId(g, obstacles);
         for (let i = 1; i < g.nodes.length - 1; i++) {
           const n = g.nodes[i];
+          if (gWinId && isPointOccludedByUpperWindow(n.x, n.y, gWinId, obstacles)) continue;
           const d = Math.hypot(x - n.x, y - n.y);
           if (d < bestDist) {
             bestDist = d;
@@ -813,9 +915,13 @@ export class GarlandBellSystem {
       }
     }
 
-    // 2. 磁吸到真实/模拟软件窗口或桌面图标的关键边缘点
-    for (const obs of obstacles) {
-      const isWin = obs.kind === 'window';
+    // 2. 磁吸到真实/模拟软件窗口（按从顶到底序优先顶层可见窗口）或桌面图标的关键边缘点
+    const orderedObs: ObstacleRect[] = [
+      ...sortWindowsBackToFront(obstacles).reverse(),
+      ...obstacles.filter((o) => !isWindowObstacle(o)),
+    ];
+    for (const obs of orderedObs) {
+      const isWin = isWindowObstacle(obs);
       const pts: Array<[number, number, number, number, string]> = isWin
         ? [
             [obs.x + 8, obs.y + 4, 8 / obs.width, 4 / obs.height, '窗口左上'],
@@ -833,6 +939,7 @@ export class GarlandBellSystem {
           ];
 
       for (const [px, py, relX, relY, tag] of pts) {
+        if (isWin && isPointOccludedByUpperWindow(px, py, obs.id, obstacles)) continue;
         const d = Math.hypot(x - px, y - py);
         if (d < bestDist) {
           bestDist = d;
@@ -854,9 +961,15 @@ export class GarlandBellSystem {
         }
       }
 
-      // 若挂饰直接点击在软件窗口内部任意位置（例如把花环贴在窗口内），直接绑定该窗口！
+      // 若挂饰直接点击在软件窗口内部任意位置（例如把花环贴在窗口内），优先绑定未被遮挡的最顶层窗口！
       if (allowGarlandSnap && !best && isWin) {
-        if (x >= obs.x + 12 && x <= obs.x + obs.width - 12 && y >= obs.y + 12 && y <= obs.y + obs.height - 12) {
+        if (
+          x >= obs.x + 12 &&
+          x <= obs.x + obs.width - 12 &&
+          y >= obs.y + 12 &&
+          y <= obs.y + obs.height - 12 &&
+          !isPointOccludedByUpperWindow(x, y, obs.id, obstacles)
+        ) {
           best = {
             x,
             y,
@@ -926,12 +1039,14 @@ export class GarlandBellSystem {
   ): OrnamentAnchor[] {
     const anchors: OrnamentAnchor[] = [...extraAnchors];
 
-    // 1. 已挂好的彩灯绳弧线挂点
+    // 1. 已挂好的彩灯绳弧线挂点（过滤被更上层窗口遮挡的节点）
     for (const g of this.garlands) {
       if (this.isAnchorHidden(g.data.start, obstacles) || this.isAnchorHidden(g.data.end, obstacles)) continue;
+      const gWinId = this.getGarlandWindowId(g, obstacles);
       const last = g.nodes.length - 1;
       for (let i = 1; i < last; i++) {
         const n = g.nodes[i];
+        if (gWinId && isPointOccludedByUpperWindow(n.x, n.y, gWinId, obstacles)) continue;
         anchors.push({
           id: `anchor-garland-${g.data.id}-${i}`,
           kind: 'garland-rope',
@@ -945,9 +1060,9 @@ export class GarlandBellSystem {
       }
     }
 
-    // 2. 打开的软件窗口顶框/窗角/底边与桌面图标顶边
+    // 2. 打开的软件窗口顶框/窗角/底边（过滤被上层窗口压住的锚点）与桌面图标顶边
     for (const obs of obstacles) {
-      const isWin = obs.kind === 'window';
+      const isWin = isWindowObstacle(obs);
       const safeW = Math.max(1, obs.width);
       const safeH = Math.max(1, obs.height);
       const topY = Math.max(3, obs.y + 4);
@@ -965,6 +1080,7 @@ export class GarlandBellSystem {
           ['br', 'window-edge', obs.x + obs.width * 0.75, obs.y + obs.height - 2, '窗口底右'],
         ];
         for (const [tag, kind, px, py, label] of winPts) {
+          if (isPointOccludedByUpperWindow(px, py, obs.id, obstacles)) continue;
           anchors.push({
             id: `anchor-win-${obs.id}-${tag}`,
             kind,
@@ -1273,13 +1389,16 @@ export class GarlandBellSystem {
     return false;
   }
 
-  /** 探测光标下可编辑/删除的挂饰或彩灯串任意一段 */
+  /** 探测光标下可编辑/删除的挂饰或彩灯串任意一段（自动跳过被上层软件窗口遮挡的下层装扮） */
   public hitTestDeletable(
     x: number,
     y: number
   ): { kind: 'ornament' | 'garland'; label: string; x: number; y: number; radius: number } | null {
+    const effObs = this.buildEffectiveObstacles(this.lastObstacles);
     for (let i = this.ornaments.length - 1; i >= 0; i--) {
       const o = this.ornaments[i];
+      const oWinId = this.getOrnamentWindowId(o, effObs);
+      if (oWinId && isPointOccludedByUpperWindow(x, y, oWinId, effObs)) continue;
       const hitY = o.data.kind === 'wreath' || o.data.kind === 'present' ? o.y : o.y + 16;
       if (Math.hypot(x - o.x, y - hitY) <= 28) {
         return { kind: 'ornament', label: '节日挂饰', x: o.x, y: hitY, radius: 24 };
@@ -1287,6 +1406,8 @@ export class GarlandBellSystem {
     }
     for (let i = this.garlands.length - 1; i >= 0; i--) {
       const g = this.garlands[i];
+      const gWinId = this.getGarlandWindowId(g, effObs);
+      if (gWinId && isPointOccludedByUpperWindow(x, y, gWinId, effObs)) continue;
       if (this.isPointNearGarland(x, y, g, 18)) {
         return { kind: 'garland', label: '彩灯串', x, y, radius: 20 };
       }
@@ -1294,10 +1415,13 @@ export class GarlandBellSystem {
     return null;
   }
 
-  /** 精确探测光标处的单个挂饰数据（供右键集成编辑小卡片使用） */
+  /** 精确探测光标处的单个挂饰数据（供右键集成编辑小卡片使用，跳过被上层软件窗口遮挡的挂饰） */
   public getOrnamentAt(x: number, y: number): OrnamentData | null {
+    const effObs = this.buildEffectiveObstacles(this.lastObstacles);
     for (let i = this.ornaments.length - 1; i >= 0; i--) {
       const o = this.ornaments[i];
+      const oWinId = this.getOrnamentWindowId(o, effObs);
+      if (oWinId && isPointOccludedByUpperWindow(x, y, oWinId, effObs)) continue;
       const hitY = o.data.kind === 'wreath' || o.data.kind === 'present' ? o.y : o.y + 16;
       if (Math.hypot(x - o.x, y - hitY) <= 28) {
         return { ...o.data, anchor: { ...o.data.anchor } };
@@ -1349,10 +1473,13 @@ export class GarlandBellSystem {
     return true;
   }
 
-  /** 精确探测光标处的单条彩灯串数据（支持整段悬链线任意位置命中） */
+  /** 精确探测光标处的单条彩灯串数据（支持整段悬链线任意位置命中，跳过被上层窗口遮挡段） */
   public getGarlandAt(x: number, y: number): GarlandData | null {
+    const effObs = this.buildEffectiveObstacles(this.lastObstacles);
     for (let i = this.garlands.length - 1; i >= 0; i--) {
       const g = this.garlands[i];
+      const gWinId = this.getGarlandWindowId(g, effObs);
+      if (gWinId && isPointOccludedByUpperWindow(x, y, gWinId, effObs)) continue;
       if (this.isPointNearGarland(x, y, g, 18)) {
         return {
           ...g.data,
@@ -1434,8 +1561,11 @@ export class GarlandBellSystem {
   }
 
   public eraseAt(x: number, y: number, sound?: SoundEngine): boolean {
+    const effObs = this.buildEffectiveObstacles(this.lastObstacles);
     for (let i = this.ornaments.length - 1; i >= 0; i--) {
       const o = this.ornaments[i];
+      const oWinId = this.getOrnamentWindowId(o, effObs);
+      if (oWinId && isPointOccludedByUpperWindow(x, y, oWinId, effObs)) continue;
       const hitY = o.data.kind === 'wreath' || o.data.kind === 'present' ? o.y : o.y + 16;
       if (Math.hypot(x - o.x, y - hitY) <= 28) {
         this.ornaments.splice(i, 1);
@@ -1445,6 +1575,8 @@ export class GarlandBellSystem {
     }
     for (let i = this.garlands.length - 1; i >= 0; i--) {
       const g = this.garlands[i];
+      const gWinId = this.getGarlandWindowId(g, effObs);
+      if (gWinId && isPointOccludedByUpperWindow(x, y, gWinId, effObs)) continue;
       if (this.isPointNearGarland(x, y, g, 18)) {
         const removedId = g.data.id;
         this.garlands.splice(i, 1);
@@ -1457,16 +1589,19 @@ export class GarlandBellSystem {
   }
 
   public tryClickOrnament(x: number, y: number, sound: SoundEngine): boolean {
+    const effObs = this.buildEffectiveObstacles(this.lastObstacles);
     for (const o of this.ornaments) {
+      const oWinId = this.getOrnamentWindowId(o, effObs);
+      if (oWinId && isPointOccludedByUpperWindow(x, y, oWinId, effObs)) continue;
       const hitY = o.data.kind === 'wreath' || o.data.kind === 'present' ? o.y : o.y + 16;
       if (Math.hypot(x - o.x, y - hitY) <= 26) {
         o.omega += (Math.random() > 0.5 ? 1 : -1) * 7.2;
         if (o.data.kind === 'bell') {
           sound.playBell(0.95);
-          this.spawnChimeSparks(o.x, o.y + 18, '#ffe285');
+          this.spawnChimeSparks(o.x, o.y + 18, '#ffe285', oWinId);
         } else if (o.data.kind === 'present') {
           sound.playGiftChime();
-          this.spawnChimeSparks(o.x, o.y - 6, '#ffd166');
+          this.spawnChimeSparks(o.x, o.y - 6, '#ffd166', oWinId);
         } else {
           sound.playToggleClick();
         }
@@ -1476,7 +1611,7 @@ export class GarlandBellSystem {
     return false;
   }
 
-  private spawnChimeSparks(x: number, y: number, color: string): void {
+  private spawnChimeSparks(x: number, y: number, color: string, sourceWindowId?: string): void {
     for (let i = 0; i < 8; i++) {
       if (this.sparks.length > 90) break;
       const ang = Math.random() * Math.PI * 2;
@@ -1489,6 +1624,7 @@ export class GarlandBellSystem {
         life: 0,
         maxLife: 0.45 + Math.random() * 0.35,
         color,
+        sourceWindowId,
       });
     }
   }
@@ -1510,10 +1646,11 @@ export class GarlandBellSystem {
     const windForce = settings.windStrength * 1.4;
     const nowMs = performance.now();
     const mouseSpeed = Math.hypot(mouseVx, mouseVy);
+    this.lastObstacles = obstacles;
 
     // 0. 对可见软件窗口计算有界自适应运动前馈预测，使挂在窗口上的彩带与挂饰与 WindowDecorSystem 100% 同频跟手
     const effectiveObstacles: ObstacleRect[] = obstacles.map((obs) => {
-      if (obs.kind !== 'window') return obs;
+      if (!isWindowObstacle(obs)) return obs;
       let st = this.winLeadStates.get(obs.id);
       if (!st) {
         st = { rawX: obs.x, rawY: obs.y, vx: 0, vy: 0, sinceMoveSec: 1, leadX: 0, leadY: 0 };
@@ -1611,6 +1748,10 @@ export class GarlandBellSystem {
       const spanFactor = Math.max(0, Math.min(1, (span - 180) / 620));
       const garlandGravity = 460 + spanFactor * 240;
       const damping = 0.93 + spanFactor * 0.025;
+      const garlandWinId = this.getGarlandWindowId(g, effectiveObstacles);
+      const mouseAvailableForGarland =
+        mouseActive &&
+        (!garlandWinId || !isPointOccludedByUpperWindow(mouseX, mouseY, garlandWinId, effectiveObstacles));
 
       for (let i = 1; i < last; i++) {
         const n = g.nodes[i];
@@ -1643,7 +1784,7 @@ export class GarlandBellSystem {
         n.x += vx + ((windForce * 0.26 + breeze + inertialFx) / Math.sqrt(mass)) * safeDt * safeDt;
         n.y += vy + (weightedG + inertialFy) * safeDt * safeDt;
 
-        if (mouseActive) {
+        if (mouseAvailableForGarland) {
           const dist = Math.hypot(n.x - mouseX, n.y - mouseY);
           if (dist < 42) {
             const factor = (1 - dist / 42) * 0.017;
@@ -1708,12 +1849,16 @@ export class GarlandBellSystem {
           o.vx = -Math.abs(o.vx) * 0.4;
         }
 
-        // 检测下方最近的软件窗口顶面
+        // 检测下方最近的软件窗口顶面（按从顶到底 Z-order 优先命中可见顶层窗口）
         let landedOnWin: ObstacleRect | null = null;
         if (o.vy > 0) {
-          for (const obs of obstacles) {
-            if (obs.kind !== 'window') continue;
+          const topToBottomWins = sortWindowsBackToFront(effectiveObstacles).reverse();
+          for (let wi = 0; wi < topToBottomWins.length; wi++) {
+            const obs = topToBottomWins[wi];
             if (o.x >= obs.x + 8 && o.x <= obs.x + obs.width - 8) {
+              if (isPointOccludedByUpperWindow(o.x, obs.y, obs.id, effectiveObstacles)) {
+                continue;
+              }
               const topY = obs.y - 4;
               if (prevY <= topY + 10 && o.y >= topY && o.y <= obs.y + 24) {
                 landedOnWin = obs;
@@ -1774,13 +1919,16 @@ export class GarlandBellSystem {
         } else if (heightmap) {
           o.y = heightmap.getSurfaceY(o.x) - 1;
         }
-        // 鼠标划过雪地里的挂饰可轻拨微晃
-        if (mouseActive && mouseSpeed > 45 && Math.hypot(mouseX - o.x, mouseY - o.y) < 32) {
+        // 鼠标划过雪地里的挂饰可轻拨微晃（被更上层窗口遮挡时不误触）
+        const groundOccluded =
+          Boolean(o.groundedObstacleId) &&
+          isPointOccludedByUpperWindow(mouseX, mouseY, o.groundedObstacleId!, effectiveObstacles);
+        if (mouseActive && !groundOccluded && mouseSpeed > 45 && Math.hypot(mouseX - o.x, mouseY - o.y) < 32) {
           o.omega += Math.max(-4.5, Math.min(4.5, mouseVx * 0.01));
           if (o.data.kind === 'bell' && nowMs - o.lastBrushSoundAt > 360) {
             o.lastBrushSoundAt = nowMs;
             sound.playBell(0.42, 1.08);
-            this.spawnChimeSparks(o.x, o.y - 4, '#ffe285');
+            this.spawnChimeSparks(o.x, o.y - 4, '#ffe285', o.groundedObstacleId);
           }
         }
         const alpha = -32 * o.theta - 6.0 * o.omega;
@@ -1826,11 +1974,16 @@ export class GarlandBellSystem {
       const anchorAx = Math.max(-14000, Math.min(14000, (curAnchorVx - o.anchorVx) / safeDt));
       o.anchorVx = curAnchorVx;
 
+      const ornWinId = this.getOrnamentWindowId(o, effectiveObstacles);
+      const mouseAvailableForOrn =
+        mouseActive &&
+        (!ornWinId || !isPointOccludedByUpperWindow(mouseX, mouseY, ornWinId, effectiveObstacles));
+
       const isStaticMount = o.data.kind === 'wreath' || o.data.kind === 'present';
       if (isStaticMount) {
         const microKick = -Math.max(-3.5, Math.min(3.5, anchorMoveX * 0.08 + anchorAx * 0.0008));
         // 鼠标直接划过花环/挂件也能轻微拨动并洒雪粉
-        if (mouseActive && mouseSpeed > 40 && Math.hypot(mouseX - o.x, mouseY - o.y) < 34) {
+        if (mouseAvailableForOrn && mouseSpeed > 40 && Math.hypot(mouseX - o.x, mouseY - o.y) < 34) {
           o.omega += Math.max(-5, Math.min(5, mouseVx * 0.012));
         }
         const alpha = -36 * o.theta - 5.0 * o.omega + microKick;
@@ -1848,7 +2001,7 @@ export class GarlandBellSystem {
       }
 
       // 鼠标直接划过（Mouse Brush）：根据鼠标速度切向分量直接施加真实物理冲量！
-      if (mouseActive && mouseSpeed > 32) {
+      if (mouseAvailableForOrn && mouseSpeed > 32) {
         const bobX = o.x + Math.sin(o.theta) * pendL;
         const bobY = o.y + Math.cos(o.theta) * pendL;
         const dist = Math.hypot(mouseX - bobX, mouseY - bobY);
@@ -1862,7 +2015,7 @@ export class GarlandBellSystem {
               o.lastBrushSoundAt = nowMs;
               const vol = Math.min(0.68, Math.abs(impulse) / 10);
               sound.playBell(vol, o.data.kind === 'bell' ? 1.0 + (i % 3) * 0.07 : 1.38);
-              this.spawnChimeSparks(bobX, bobY, o.data.kind === 'bell' ? '#ffe285' : '#e6f4ff');
+              this.spawnChimeSparks(bobX, bobY, o.data.kind === 'bell' ? '#ffe285' : '#e6f4ff', ornWinId);
             }
           }
         }
@@ -1904,18 +2057,39 @@ export class GarlandBellSystem {
     obstacles: ObstacleRect[] = [],
     settings?: WallpaperSettings
   ): void {
-    // 0. 自动为可见软件窗口标题栏渲染圣诞灯串（当新版物理 WindowDecorSystem 未启用时作为轻量灯串回退）
-    if (settings?.autoWindowLights && !settings?.windowDecorEnabled) {
-      this.renderAutoWindowLights(ctx, timeSec, obstacles, settings);
+    const rawObstacles = obstacles.length > 0 ? obstacles : this.lastObstacles;
+    if (obstacles.length > 0) {
+      this.lastObstacles = obstacles;
+    }
+    const effectiveObstacles = this.buildEffectiveObstacles(rawObstacles);
+    const sortedWindows = sortWindowsBackToFront(effectiveObstacles);
+    const windowRank = new Map<string, number>();
+    for (let i = 0; i < sortedWindows.length; i++) {
+      windowRank.set(sortedWindows[i].id, i);
     }
 
-    // 1. 绘制所有用户/预设物理彩灯与彩条
-    for (let i = 0; i < this.garlands.length; i++) {
-      const g = this.garlands[i];
-      if (this.isAnchorHidden(g.data.start, obstacles) || this.isAnchorHidden(g.data.end, obstacles)) {
+    // 0. 自动为可见软件窗口标题栏渲染圣诞灯串（当新版物理 WindowDecorSystem 未启用时作为轻量灯串回退）
+    if (settings?.autoWindowLights && !settings?.windowDecorEnabled) {
+      this.renderAutoWindowLights(ctx, timeSec, effectiveObstacles, settings);
+    }
+
+    // 1. 按窗口 Z-order 画家算法从底到顶绘制所有用户/预设物理彩灯与彩条，并对附着于窗口的灯串精准挖空更上层软件窗口
+    const orderedGarlands = this.garlands
+      .map((g, idx) => {
+        const winId = this.getGarlandWindowId(g, effectiveObstacles);
+        return { g, idx, rank: winId !== undefined ? (windowRank.get(winId) ?? -1) : -1 };
+      })
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx));
+
+    for (let k = 0; k < orderedGarlands.length; k++) {
+      const { g, idx } = orderedGarlands[k];
+      if (this.isAnchorHidden(g.data.start, rawObstacles) || this.isAnchorHidden(g.data.end, rawObstacles)) {
         continue;
       }
-      this.drawGarland(ctx, g, timeSec, i);
+      const occluders = this.getGarlandOccluders(g, effectiveObstacles);
+      withUpperWindowsClip(ctx, this.width, this.height, occluders, () => {
+        this.drawGarland(ctx, g, timeSec, idx);
+      });
     }
 
     // 2. 绘制拖拽中的灯串预览虚线
@@ -1945,18 +2119,34 @@ export class GarlandBellSystem {
       ctx.restore();
     }
 
-    // 3. 绘制所有物理挂饰（悬挂单摆 / 重力自由落体 / 半陷雪地或窗顶）
-    for (let i = 0; i < this.ornaments.length; i++) {
-      const o = this.ornaments[i];
-      if (o.physicsState === 'hanging' && !o.data.garlandId && this.isAnchorHidden(o.data.anchor, obstacles)) {
+    // 3. 按窗口 Z-order 从底到顶绘制所有物理挂饰，并对附着于软件窗口/窗附着彩灯的挂饰精准挖空更上层软件窗口
+    const orderedOrnaments = this.ornaments
+      .map((o, idx) => {
+        const winId = this.getOrnamentWindowId(o, effectiveObstacles);
+        return { o, idx, rank: winId !== undefined ? (windowRank.get(winId) ?? -1) : -1 };
+      })
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx));
+
+    for (let k = 0; k < orderedOrnaments.length; k++) {
+      const { o } = orderedOrnaments[k];
+      if (o.physicsState === 'hanging' && !o.data.garlandId && this.isAnchorHidden(o.data.anchor, rawObstacles)) {
         continue;
       }
-      this.drawOrnament(ctx, o, timeSec);
+      const occluders = this.getOrnamentOccluders(o, effectiveObstacles);
+      withUpperWindowsClip(ctx, this.width, this.height, occluders, () => {
+        this.drawOrnament(ctx, o, timeSec);
+      });
     }
 
-    // 4. 绘制铃铛星光微粒
+    // 4. 绘制铃铛星光微粒（跳过被更上层软件窗口遮挡的星光）
     ctx.save();
     for (const s of this.sparks) {
+      if (
+        s.sourceWindowId &&
+        isPointOccludedByUpperWindow(s.x, s.y, s.sourceWindowId, effectiveObstacles)
+      ) {
+        continue;
+      }
       const alpha = 1 - s.life / s.maxLife;
       ctx.globalAlpha = alpha;
       ctx.fillStyle = s.color;
@@ -2021,7 +2211,7 @@ export class GarlandBellSystem {
     }
   }
 
-  /** 自动沿可见软件窗口顶部边缘绘制贴合标题栏的圣诞灯串 */
+  /** 自动沿可见软件窗口顶部边缘绘制贴合标题栏的圣诞灯串（按 Z-order 从底到顶，精准挖空更上层软件窗口） */
   private renderAutoWindowLights(
     ctx: CanvasRenderingContext2D,
     timeSec: number,
@@ -2032,9 +2222,10 @@ export class GarlandBellSystem {
     const style = settings.activeLightStyle;
     const anim = settings.activeLightAnimMode;
 
+    const sortedWindows = sortWindowsBackToFront(obstacles);
     let winIdx = 0;
-    for (const obs of obstacles) {
-      if (obs.kind !== 'window') continue;
+    for (let wi = 0; wi < sortedWindows.length; wi++) {
+      const obs = sortedWindows[wi];
       // 如果用户已经给该窗口手动挂了专用窗口灯串，不重复叠加
       if (this.garlands.some((g) => g.data.attachedWindowId === obs.id)) continue;
 
@@ -2050,7 +2241,10 @@ export class GarlandBellSystem {
         const sag = Math.sin(f * Math.PI * 2) * 1.1 + Math.sin(f * Math.PI) * 2.2;
         pts.push({ x: px, y: y0 + sag });
       }
-      this.drawLightStrandAlongPoints(ctx, pts, style, colors, anim, timeSec, winIdx * 3.1, true);
+      const curWinIdx = winIdx;
+      withWindowOcclusionClip(ctx, this.width, this.height, obs.id, obstacles, () => {
+        this.drawLightStrandAlongPoints(ctx, pts, style, colors, anim, timeSec, curWinIdx * 3.1, true);
+      });
       winIdx++;
     }
   }

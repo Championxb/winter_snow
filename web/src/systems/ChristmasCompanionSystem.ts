@@ -1,4 +1,13 @@
 import type { ObstacleRect } from '../types';
+import { getBrushedBrassPattern, getKnitWoolPattern } from '../utils/MaterialTextures';
+import { drawOpticalGlow, getSharedSceneLighting } from '../utils/OpticalLights';
+import {
+  getEffectiveWindowZ,
+  isPointOccludedByUpperWindow,
+  isWindowObstacle,
+  sortWindowsBackToFront,
+  withWindowOcclusionClip,
+} from '../utils/WindowOcclusion';
 import type { SnowHeightmap } from './SnowHeightmap';
 
 /** 6 位自主 AI 圣诞伙伴类型 */
@@ -456,6 +465,7 @@ interface FlyingSnowball {
 interface CompanionParticle {
   kind: 'snow' | 'star';
   layer: 'ground' | 'window';
+  obstacleId?: string | null;
   x: number;
   y: number;
   vx: number;
@@ -546,6 +556,7 @@ export class ChristmasCompanionSystem {
   private particles: CompanionParticle[] = [];
 
   private surfaceProviders: CompanionSurfaceProviders = {};
+  private lastObstacles: ObstacleRect[] = [];
   private externalPeers: CompanionPeerInfo[] = [];
   private treeXs: number[] = [];
   private pendingExternalHits: ExternalSnowballHitEvent[] = [];
@@ -638,8 +649,9 @@ export class ChristmasCompanionSystem {
       comp.state = 'idle';
       comp.stateTimer = 1.2;
     }
-    this.spawnParticles('snow', layer, hitX, hitY, 12);
-    this.spawnParticles('star', layer, comp.x, comp.y - 26, 3);
+    const winId = this.getCompanionWindowId(comp);
+    this.spawnParticles('snow', layer, hitX, hitY, 12, winId);
+    this.spawnParticles('star', layer, comp.x, comp.y - 26, 3, winId);
     this.playSnowballHitSound(sound);
     return true;
   }
@@ -741,11 +753,21 @@ export class ChristmasCompanionSystem {
     return Boolean(this.enabled && this.dragPress !== null);
   }
 
-  /** 命中测试：返回位于 (x, y) 处的伙伴 ID（优先最上层/最近者） */
+  /** 命中测试：返回位于 (x, y) 处的伙伴 ID（优先最上层可见/最近者，跳过被上层软件窗口遮挡的下层伙伴） */
   public hitTest(x: number, y: number): string | null {
     if (!this.enabled) return null;
     let bestId: string | null = null;
+    let bestZ = -Infinity;
     let bestDist = Infinity;
+
+    const totalObs = this.lastObstacles.length;
+    const winZMap = new Map<string, number>();
+    for (let i = 0; i < totalObs; i++) {
+      const o = this.lastObstacles[i];
+      if (isWindowObstacle(o)) {
+        winZMap.set(o.id, getEffectiveWindowZ(o, i, totalObs));
+      }
+    }
 
     for (let i = this.companions.length - 1; i >= 0; i--) {
       const c = this.companions[i];
@@ -755,7 +777,21 @@ export class ChristmasCompanionSystem {
       const dy = y - cy;
       const hitRadius = 26;
       const dist = Math.hypot(dx, dy);
-      if (dist <= hitRadius && dist < bestDist) {
+      if (dist > hitRadius) continue;
+
+      const winId = this.getCompanionWindowId(c);
+      if (winId && isPointOccludedByUpperWindow(x, y, winId, this.lastObstacles)) {
+        continue;
+      }
+
+      const z =
+        c.state === 'dragged'
+          ? Infinity
+          : winId
+            ? (winZMap.get(winId) ?? 0) + 1000
+            : -1000;
+      if (z > bestZ || (z === bestZ && dist < bestDist)) {
+        bestZ = z;
         bestDist = dist;
         bestId = c.id;
       }
@@ -901,6 +937,7 @@ export class ChristmasCompanionSystem {
     sound?: CompanionSoundLike
   ): boolean {
     if (!this.dragPress) return false;
+    this.lastObstacles = obstacles;
 
     const press = this.dragPress;
     this.dragPress = null;
@@ -946,8 +983,8 @@ export class ChristmasCompanionSystem {
       comp.state = 'celebrate';
       comp.stateTimer = 1.0;
       comp.stateElapsed = 0;
-      this.spawnParticles('snow', 'window', landX, landY - 3, 10);
-      this.spawnParticles('star', 'window', landX, landY - 30, 4);
+      this.spawnParticles('snow', 'window', landX, landY - 3, 10, snapWin.id);
+      this.spawnParticles('star', 'window', landX, landY - 30, 4, snapWin.id);
       this.playChirpOrPop(sound, 'land');
       return true;
     }
@@ -1072,7 +1109,7 @@ export class ChristmasCompanionSystem {
     return removed;
   }
 
-  /** 返回所有伙伴的点击交互热区数组（供宿主透明穿透层动态开窗） */
+  /** 返回所有未被上层软件窗口遮挡的伙伴点击交互热区数组（供宿主透明穿透层动态开窗） */
   public getInteractiveZones(): CompanionInteractiveZone[] {
     if (!this.enabled) return [];
     const zones: CompanionInteractiveZone[] = [];
@@ -1080,6 +1117,11 @@ export class ChristmasCompanionSystem {
     for (const c of this.companions) {
       const h = 52;
       const w = 52;
+      const winId = this.getCompanionWindowId(c);
+      const centerY = c.y - c.hopOffset - this.getCompanionHalfHeight(c.kind);
+      if (winId && isPointOccludedByUpperWindow(c.x, centerY, winId, this.lastObstacles)) {
+        continue;
+      }
       zones.push({
         x: Math.round(c.x - w * 0.5),
         y: Math.round(c.y - c.hopOffset - h + 6),
@@ -1191,6 +1233,7 @@ export class ChristmasCompanionSystem {
     if (env?.peerPositions) {
       this.setPeerPositions(env.peerPositions);
     }
+    this.lastObstacles = obstacles;
     if (!this.enabled) return;
 
     const safeDt = clamp(Number.isFinite(dt) ? dt : 0.016, 0.001, 0.08);
@@ -1228,17 +1271,28 @@ export class ChristmasCompanionSystem {
     this.renderLayer(ctx, timeSec, 'ground');
   }
 
-  /** 分层渲染：仅绘制软件窗口顶部/底部边缘的伙伴、低窗彩灯攀爬梯子、窗顶雪球与微粒（供置顶透明伴生层使用，杜绝遮挡与重影） */
-  public renderWindowLayer(ctx: CanvasRenderingContext2D, timeSec: number): void {
+  /** 分层渲染：仅绘制软件窗口顶部/底部边缘的伙伴、低窗彩灯攀爬梯子、窗顶雪球与微粒（供置顶透明伴生层使用，按窗口 Z-order 反向挖空裁剪防穿模与重影） */
+  public renderWindowLayer(
+    ctx: CanvasRenderingContext2D,
+    timeSec: number,
+    obstacles?: ObstacleRect[]
+  ): void {
     if (!this.enabled) return;
+    if (obstacles) {
+      this.lastObstacles = obstacles;
+    }
     this.renderLayer(ctx, timeSec, 'window');
   }
 
   /** 一次性绘制底雪层与窗顶层（供浏览器预览与单窗 overlay 模式使用） */
-  public render(ctx: CanvasRenderingContext2D, timeSec: number): void {
+  public render(
+    ctx: CanvasRenderingContext2D,
+    timeSec: number,
+    obstacles?: ObstacleRect[]
+  ): void {
     if (!this.enabled) return;
     this.renderGroundLayer(ctx, timeSec);
-    this.renderWindowLayer(ctx, timeSec);
+    this.renderWindowLayer(ctx, timeSec, obstacles);
   }
 
   // ==================== 实体创建与配置辅助 ====================
@@ -1383,6 +1437,17 @@ export class ChristmasCompanionSystem {
     );
   }
 
+  /** 返回窗口层伙伴当前附着/攀爬的目标软件窗口 ID */
+  private getCompanionWindowId(comp: CompanionEntity): string | null {
+    if (comp.surface === 'window' || comp.surface === 'window-bottom') {
+      return comp.obstacleId;
+    }
+    if (comp.state === 'climb-ladder' && comp.ladder?.target === 'window-bottom') {
+      return comp.ladder.targetObstacleId;
+    }
+    return null;
+  }
+
   private getCompanionHalfHeight(kind: CompanionKind): number {
     if (kind === 'reindeer' || kind === 'elf') return 20;
     return 18;
@@ -1404,17 +1469,18 @@ export class ChristmasCompanionSystem {
   }
 
   private getValidWindows(obstacles: ObstacleRect[]): ObstacleRect[] {
-    const out: ObstacleRect[] = [];
-    for (let i = 0; i < obstacles.length; i++) {
+    const indexed: Array<{ o: ObstacleRect; z: number; idx: number }> = [];
+    const total = obstacles.length;
+    for (let i = 0; i < total; i++) {
       const o = obstacles[i];
-      if (o.kind !== 'window') continue;
+      if (!isWindowObstacle(o)) continue;
       if (o.width < MIN_COMPANION_WINDOW_WIDTH) continue;
       if (o.y < 0 || o.y > this.height - 28) continue;
       if (o.x + o.width <= 32 || o.x >= this.width - 32) continue;
-      out.push(o);
+      indexed.push({ o, z: getEffectiveWindowZ(o, i, total), idx: i });
     }
-    out.sort((a, b) => (b.zIndex ?? 0) - (a.zIndex ?? 0));
-    return out;
+    indexed.sort((a, b) => (a.z !== b.z ? b.z - a.z : a.idx - b.idx));
+    return indexed.map((entry) => entry.o);
   }
 
   /**
@@ -1469,13 +1535,18 @@ export class ChristmasCompanionSystem {
     let best: ObstacleRect | null = null;
     let bestScore = Infinity;
 
-    for (const obs of valid) {
+    for (let i = 0; i < valid.length; i++) {
+      const obs = valid[i];
       const maxX = obs.x + this.getWindowMaxOffsetX(obs) + 8;
       if (dropX < obs.x + 12 || dropX > maxX) continue;
       const topY = this.getWindowSurfaceY(obs, dropX);
+      // 跳过已被更高层软件窗口压住的窗顶区域，杜绝落入上层窗背后
+      if (isPointOccludedByUpperWindow(dropX, topY, obs.id, obstacles)) continue;
+      if (isPointOccludedByUpperWindow(dropX, obs.y + 4, obs.id, obstacles)) continue;
       const dy = topY - dropFootY;
       if (dy >= -38 && dy <= 78) {
-        const score = Math.abs(dy);
+        // valid 已按顶层优先排序，垂直距离相近时优先最靠顶层的可见窗口
+        const score = Math.abs(dy) + i * 2.5;
         if (score < bestScore) {
           bestScore = score;
           best = obs;
@@ -1541,6 +1612,7 @@ export class ChristmasCompanionSystem {
     }
 
     const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
+    const winId = this.getCompanionWindowId(comp);
     comp.hopVelocity = comp.clickStreak >= 2 ? 190 : 160;
     comp.squashX = 0.85;
     comp.squashY = 1.22;
@@ -1549,19 +1621,19 @@ export class ChristmasCompanionSystem {
       // 连点 2 次：害羞转圈 + 细腻微光星芒！
       comp.shyBlushTimer = 2.0;
       comp.spinAngle = Math.PI * 2 * comp.facing;
-      this.spawnParticles('star', layer, comp.x, comp.y - 26, 7);
-      this.spawnParticles('snow', layer, comp.x, comp.y - 18, 5);
+      this.spawnParticles('star', layer, comp.x, comp.y - 26, 7, winId);
+      this.spawnParticles('snow', layer, comp.x, comp.y - 18, 5, winId);
       this.playChirpOrPop(sound, 'happy');
     } else if (comp.clickStreak >= 3) {
       // 连点 3 次+：俏皮朝鼠标方向丢一颗小彩蛋雪球！
       comp.shyBlushTimer = 1.6;
       comp.facing = clickX >= comp.x ? 1 : -1;
       this.throwEasterEggSnowballAt(comp, clickX, Math.min(clickY, comp.y - 48), sound);
-      this.spawnParticles('star', layer, comp.x, comp.y - 26, 5);
+      this.spawnParticles('star', layer, comp.x, comp.y - 26, 5, winId);
       comp.clickStreak = 0;
     } else {
-      this.spawnParticles('star', layer, comp.x, comp.y - 26, 4);
-      this.spawnParticles('snow', layer, comp.x, comp.y - 12, 4);
+      this.spawnParticles('star', layer, comp.x, comp.y - 26, 4, winId);
+      this.spawnParticles('snow', layer, comp.x, comp.y - 12, 4, winId);
       this.playChirpOrPop(sound, 'happy');
     }
   }
@@ -1923,6 +1995,12 @@ export class ChristmasCompanionSystem {
           const maxX = win.x + this.getWindowMaxOffsetX(win);
           if (comp.x < win.x + WINDOW_EDGE_MARGIN || comp.x > maxX) continue;
           const winTop = this.getWindowSurfaceY(win, comp.x);
+          if (
+            isPointOccludedByUpperWindow(comp.x, winTop, win.id, this.lastObstacles) ||
+            isPointOccludedByUpperWindow(comp.x, win.y + 4, win.id, this.lastObstacles)
+          ) {
+            continue;
+          }
           if (prevY <= winTop + 6 && comp.y >= winTop - 4) {
             comp.surface = 'window';
             comp.obstacleId = win.id;
@@ -1939,7 +2017,7 @@ export class ChristmasCompanionSystem {
             comp.state = 'idle';
             comp.stateTimer = randRange(0.9, 1.8);
             comp.stateElapsed = 0;
-            this.spawnParticles('snow', 'window', comp.x, winTop - 3, 10);
+            this.spawnParticles('snow', 'window', comp.x, winTop - 3, 10, win.id);
             this.playChirpOrPop(sound, 'land');
             return;
           }
@@ -1969,7 +2047,7 @@ export class ChristmasCompanionSystem {
           comp.reindeerPranceTimer = 1.2;
           comp.hopVelocity = 128;
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
-          this.spawnParticles('star', layer, comp.x + comp.facing * 12, comp.y - 26, 2);
+          this.spawnParticles('star', layer, comp.x + comp.facing * 12, comp.y - 26, 2, this.getCompanionWindowId(comp));
         }
         if (comp.stateTimer <= 0) {
           this.chooseNextBehavior(comp, heightmap, lowClimbWindows, activeWindow);
@@ -2029,7 +2107,7 @@ export class ChristmasCompanionSystem {
           comp.squashY = 1.16;
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
           const midX = targetX !== null ? (comp.x + targetX) * 0.5 : comp.x + comp.facing * 16;
-          this.spawnParticles('star', layer, midX, comp.y - 26, 5);
+          this.spawnParticles('star', layer, midX, comp.y - 26, 5, this.getCompanionWindowId(comp));
           this.playChirpOrPop(sound, 'happy');
         }
         if (comp.stateTimer <= 0) {
@@ -2051,7 +2129,7 @@ export class ChristmasCompanionSystem {
           comp.facing = comp.facing === 1 ? -1 : 1;
           comp.hopVelocity = 118;
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
-          this.spawnParticles('star', layer, comp.x, comp.y - 34, 1);
+          this.spawnParticles('star', layer, comp.x, comp.y - 34, 1, this.getCompanionWindowId(comp));
         }
         if (comp.stateTimer <= 0) {
           comp.socialPartnerId = null;
@@ -2077,7 +2155,7 @@ export class ChristmasCompanionSystem {
           comp.hopVelocity = 122;
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
           const midX = targetX !== null ? (comp.x + targetX) * 0.5 : comp.x + comp.facing * 14;
-          this.spawnParticles('star', layer, midX, comp.y - 24, 6);
+          this.spawnParticles('star', layer, midX, comp.y - 24, 6, this.getCompanionWindowId(comp));
           sound?.playBell?.(0.24, 1.45);
         }
         if (comp.stateTimer <= 0) {
@@ -2099,7 +2177,7 @@ export class ChristmasCompanionSystem {
         }
         if (Math.random() < dt * 1.8) {
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
-          this.spawnParticles('star', layer, comp.x, comp.y - 34, 1);
+          this.spawnParticles('star', layer, comp.x, comp.y - 34, 1, this.getCompanionWindowId(comp));
         }
         if (comp.stateTimer <= 0) {
           comp.state = 'walk';
@@ -2153,7 +2231,8 @@ export class ChristmasCompanionSystem {
                 this.isWindowLayerCompanion(comp) ? 'window' : 'ground',
                 comp.x - comp.facing * 12,
                 comp.y - 3,
-                1
+                1,
+                this.getCompanionWindowId(comp)
               );
             }
             if (comp.bellySlideTimer <= 0) {
@@ -2246,7 +2325,7 @@ export class ChristmasCompanionSystem {
           ball.dustAccum = 0;
           const bx = comp.x + comp.facing * (14 + ball.radius);
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
-          this.spawnParticles('snow', layer, bx - comp.facing * ball.radius * 0.5, comp.y - 3, 2);
+          this.spawnParticles('snow', layer, bx - comp.facing * ball.radius * 0.5, comp.y - 3, 2, this.getCompanionWindowId(comp));
         }
 
         if (ball.radius >= ball.targetRadius) {
@@ -2276,8 +2355,9 @@ export class ChristmasCompanionSystem {
           comp.stateElapsed = 0;
           comp.hopVelocity = 150;
           const layer = this.isWindowLayerCompanion(comp) ? 'window' : 'ground';
-          this.spawnParticles('star', layer, comp.buildX, comp.y - 26, 7);
-          this.spawnParticles('snow', layer, comp.buildX, comp.y - 10, 10);
+          const winId = this.getCompanionWindowId(comp);
+          this.spawnParticles('star', layer, comp.buildX, comp.y - 26, 7, winId);
+          this.spawnParticles('snow', layer, comp.buildX, comp.y - 10, 10, winId);
           this.inviteNearbyCheerers(comp, comp.buildX);
         }
         break;
@@ -2406,6 +2486,7 @@ export class ChristmasCompanionSystem {
     comp.stateTimer = 2.0;
     comp.hopOffset = 0;
     comp.hopVelocity = 0;
+    comp.plowPushBaseGroundY = comp.y;
 
     const clearHeight = Math.max(92, comp.y - (plow.bodyTopY - 36));
     comp.vy = -clamp(Math.sqrt(2 * GRAVITY_PLOW_JUMP * clearHeight), 315, 435);
@@ -2781,6 +2862,14 @@ export class ChristmasCompanionSystem {
     return count;
   }
 
+  private isLowWindowClimbPointOccluded(obs: ObstacleRect, x: number): boolean {
+    const bottomY = obs.y + obs.height;
+    return (
+      isPointOccludedByUpperWindow(x, bottomY, obs.id, this.lastObstacles) ||
+      isPointOccludedByUpperWindow(x, bottomY - 6, obs.id, this.lastObstacles)
+    );
+  }
+
   private findLowWindowDirectlyAbove(
     x: number,
     lowClimbWindows: ObstacleRect[],
@@ -2789,6 +2878,7 @@ export class ChristmasCompanionSystem {
     for (const w of lowClimbWindows) {
       const span = this.getWindowBottomBoundsX(w);
       if (x < span.minX || x > span.maxX) continue;
+      if (this.isLowWindowClimbPointOccluded(w, x)) continue;
       const gap = this.getLowWindowGapAtX(w, x, heightmap);
       if (gap >= LOW_WINDOW_MIN_GAP && gap <= LOW_WINDOW_MAX_GAP) {
         return w;
@@ -2813,28 +2903,48 @@ export class ChristmasCompanionSystem {
     }
 
     let chosen: ObstacleRect | null = null;
+    let chosenApproachX = comp.x;
     let bestScore = Infinity;
     for (const w of lowClimbWindows) {
       const occ = this.getLowWindowOccupancy(w.id);
       if (occ >= 2) continue;
       const span = this.getWindowBottomBoundsX(w);
-      const nearestX = clamp(comp.x, span.minX + 6, Math.max(span.minX + 6, span.maxX - 6));
-      const score = occ * 300 + Math.abs(nearestX - comp.x);
+      const minX = span.minX + 6;
+      const maxX = Math.max(minX, span.maxX - 6);
+      const preferredX = clamp(comp.x, minX, maxX);
+      // 若最近点被上层窗口挡住，则尝试在底边扫描寻找未遮挡的攀爬点
+      let validX: number | null = null;
+      if (!this.isLowWindowClimbPointOccluded(w, preferredX)) {
+        validX = preferredX;
+      } else {
+        const samples = 5;
+        let bestSampleDist = Infinity;
+        for (let s = 0; s < samples; s++) {
+          const sx = lerp(minX, maxX, s / (samples - 1));
+          if (this.isLowWindowClimbPointOccluded(w, sx)) continue;
+          const d = Math.abs(sx - comp.x);
+          if (d < bestSampleDist) {
+            bestSampleDist = d;
+            validX = sx;
+          }
+        }
+      }
+      if (validX === null) continue;
+      const score = occ * 300 + Math.abs(validX - comp.x);
       if (score < bestScore) {
         bestScore = score;
         chosen = w;
+        chosenApproachX = validX;
       }
     }
     if (!chosen) return false;
 
-    const span = this.getWindowBottomBoundsX(chosen);
-    const approachX = clamp(comp.x, span.minX + 10, Math.max(span.minX + 10, span.maxX - 10));
     comp.climbApproachObstacleId = chosen.id;
-    comp.climbApproachX = approachX;
+    comp.climbApproachX = chosenApproachX;
     comp.state = 'walk';
     comp.stateTimer = 8.0;
     comp.stateElapsed = 0;
-    comp.facing = approachX >= comp.x ? 1 : -1;
+    comp.facing = chosenApproachX >= comp.x ? 1 : -1;
     return true;
   }
 
@@ -2968,6 +3078,7 @@ export class ChristmasCompanionSystem {
     if (span.maxX - span.minX < 28) return false;
 
     const bottomX = clamp(comp.x, span.minX, span.maxX);
+    if (this.isLowWindowClimbPointOccluded(chosen, bottomX)) return false;
     const gap = this.getLowWindowGapAtX(chosen, bottomX, heightmap);
     if (gap < LOW_WINDOW_MIN_GAP || gap > LOW_WINDOW_MAX_GAP) return false;
 
@@ -3306,8 +3417,8 @@ export class ChristmasCompanionSystem {
           const cy = peer.y - 24;
           if (Math.hypot(sb.x - cx, sb.y - cy) <= 24) {
             hit = true;
-            this.spawnParticles('snow', sb.layer, sb.x, sb.y, 12);
-            this.spawnParticles('star', sb.layer, cx, cy - 12, 3);
+            this.spawnParticles('snow', sb.layer, sb.x, sb.y, 12, sb.obstacleId);
+            this.spawnParticles('star', sb.layer, cx, cy - 12, 3, sb.obstacleId);
             this.pendingExternalHits.push({ targetId: peer.id, x: sb.x, y: sb.y, layer: sb.layer });
             this.playSnowballHitSound(sound);
             break;
@@ -3329,8 +3440,8 @@ export class ChristmasCompanionSystem {
             comp.hopVelocity = Math.max(comp.hopVelocity, 130);
             comp.squashX = 1.22;
             comp.squashY = 0.8;
-            this.spawnParticles('snow', sb.layer, sb.x, sb.y, 12);
-            this.spawnParticles('star', sb.layer, cx, cy - 12, 4);
+            this.spawnParticles('snow', sb.layer, sb.x, sb.y, 12, sb.obstacleId);
+            this.spawnParticles('star', sb.layer, cx, cy - 12, 4, sb.obstacleId);
             this.playSnowballHitSound(sound);
             break;
           }
@@ -3351,7 +3462,7 @@ export class ChristmasCompanionSystem {
       }
 
       if (sb.y >= floorY || sb.age >= sb.maxAge || sb.x < -30 || sb.x > this.width + 30) {
-        this.spawnParticles('snow', sb.layer, sb.x, Math.min(sb.y, floorY), 8);
+        this.spawnParticles('snow', sb.layer, sb.x, Math.min(sb.y, floorY), 8, sb.obstacleId);
         this.flyingSnowballs.splice(i, 1);
       }
     }
@@ -3362,7 +3473,8 @@ export class ChristmasCompanionSystem {
     layer: 'ground' | 'window',
     x: number,
     y: number,
-    count: number
+    count: number,
+    obstacleId?: string | null
   ): void {
     for (let i = 0; i < count; i++) {
       if (this.particles.length >= MAX_PARTICLES) {
@@ -3374,6 +3486,7 @@ export class ChristmasCompanionSystem {
         this.particles.push({
           kind: 'snow',
           layer,
+          obstacleId: layer === 'window' ? (obstacleId ?? null) : null,
           x: x + randRange(-5, 5),
           y: y + randRange(-4, 4),
           vx: Math.cos(angle) * speed,
@@ -3391,6 +3504,7 @@ export class ChristmasCompanionSystem {
         this.particles.push({
           kind: 'star',
           layer,
+          obstacleId: layer === 'window' ? (obstacleId ?? null) : null,
           x: x + randRange(-6, 6),
           y: y + randRange(-6, 6),
           vx: Math.cos(angle) * speed,
@@ -3435,7 +3549,134 @@ export class ChristmasCompanionSystem {
   ): void {
     ctx.save();
 
-    // 1. 低窗底雪攀爬彩灯小梯子（归属 window 层，供 windowFxOverlay 置顶层渲染防窗口遮挡）
+    if (layer === 'window') {
+      // 多软件窗口堆叠防穿模：严格按有效 Z-order 从底到顶分组，并逐窗用 evenodd 挖空所有上层软件窗口！
+      const obsList = this.lastObstacles;
+      const orderedWins = sortWindowsBackToFront(obsList);
+      const winIdSet = new Set(orderedWins.map((w) => w.id));
+
+      let draggedToDraw: CompanionEntity | null = null;
+      const drawnLadders = new Set<string>();
+      const drawnPreviews = new Set<string>();
+      const drawnCompanions = new Set<string>();
+      const drawnSnowballs = new Set<string>();
+      const drawnParticles = new Set<CompanionParticle>();
+
+      for (const win of orderedWins) {
+        const winId = win.id;
+        const winLadders: CompanionEntity[] = [];
+        const winPreviews: CompanionEntity[] = [];
+        const winCompanions: CompanionEntity[] = [];
+        const winBalls: FlyingSnowball[] = [];
+        const winParts: CompanionParticle[] = [];
+
+        for (const c of this.companions) {
+          if (c.state === 'climb-ladder' && c.ladder && c.ladder.target === 'window-bottom') {
+            if (c.ladder.targetObstacleId === winId) {
+              winLadders.push(c);
+            }
+          }
+          if (!this.isWindowLayerCompanion(c)) continue;
+          const cWinId = this.getCompanionWindowId(c);
+          if (cWinId !== winId) continue;
+          if (c.state === 'build-snowman') {
+            winPreviews.push(c);
+          }
+          if (c.state === 'dragged') {
+            draggedToDraw = c;
+          } else {
+            winCompanions.push(c);
+          }
+        }
+        for (const sb of this.flyingSnowballs) {
+          if (sb.layer === 'window' && sb.obstacleId === winId) {
+            winBalls.push(sb);
+          }
+        }
+        for (const p of this.particles) {
+          if (p.layer === 'window' && p.obstacleId === winId) {
+            winParts.push(p);
+          }
+        }
+
+        if (
+          winLadders.length === 0 &&
+          winPreviews.length === 0 &&
+          winCompanions.length === 0 &&
+          winBalls.length === 0 &&
+          winParts.length === 0
+        ) {
+          continue;
+        }
+
+        withWindowOcclusionClip(ctx, this.width, this.height, winId, obsList, () => {
+          for (const c of winLadders) {
+            if (c.ladder) this.drawFestiveLadder(ctx, c.ladder, timeSec);
+            drawnLadders.add(c.id);
+          }
+          for (const c of winPreviews) {
+            this.drawBuildingSnowmanPreview(ctx, c);
+            drawnPreviews.add(c.id);
+          }
+          for (const c of winCompanions) {
+            this.drawCompanionWithAccessories(ctx, c, timeSec);
+            drawnCompanions.add(c.id);
+          }
+          for (const sb of winBalls) {
+            this.drawFlyingSnowball(ctx, sb);
+            drawnSnowballs.add(sb.id);
+          }
+          for (const p of winParts) {
+            this.drawSingleParticle(ctx, p);
+            drawnParticles.add(p);
+          }
+        });
+      }
+
+      // 兜底绘制无有效窗口归属的过渡帧窗口层元素（如刚关闭窗口瞬间未散尽的粒子）
+      for (const c of this.companions) {
+        if (
+          c.state === 'climb-ladder' &&
+          c.ladder &&
+          c.ladder.target === 'window-bottom' &&
+          !drawnLadders.has(c.id)
+        ) {
+          this.drawFestiveLadder(ctx, c.ladder, timeSec);
+        }
+        if (!this.isWindowLayerCompanion(c)) continue;
+        if (c.state === 'build-snowman' && !drawnPreviews.has(c.id)) {
+          this.drawBuildingSnowmanPreview(ctx, c);
+        }
+        if (c.state === 'dragged') {
+          draggedToDraw = c;
+          continue;
+        }
+        if (!drawnCompanions.has(c.id)) {
+          const cWinId = this.getCompanionWindowId(c);
+          if (!cWinId || !winIdSet.has(cWinId)) {
+            this.drawCompanionWithAccessories(ctx, c, timeSec);
+          }
+        }
+      }
+      if (draggedToDraw) {
+        this.drawCompanionWithAccessories(ctx, draggedToDraw, timeSec);
+      }
+      for (const sb of this.flyingSnowballs) {
+        if (sb.layer === 'window' && !drawnSnowballs.has(sb.id)) {
+          this.drawFlyingSnowball(ctx, sb);
+        }
+      }
+      for (const p of this.particles) {
+        if (p.layer === 'window' && !drawnParticles.has(p)) {
+          this.drawSingleParticle(ctx, p);
+        }
+      }
+
+      ctx.restore();
+      return;
+    }
+
+    // 1. 地面层梯子（预留）
     for (const c of this.companions) {
       if (c.state !== 'climb-ladder' || !c.ladder) continue;
       const ladLayer: 'ground' | 'window' = c.ladder.target === 'window-bottom' ? 'window' : 'ground';
@@ -3484,66 +3725,94 @@ export class ChristmasCompanionSystem {
     timeSec: number
   ): void {
     const drawY = comp.y - comp.hopOffset;
+    const lighting = getSharedSceneLighting();
+    const localKeyDir = clamp(lighting.keyLightDirX * comp.facing, -0.85, 0.85);
+    const warmStrength = clamp(
+      lighting.warmLightIntensity * lighting.liveFlicker * 0.36 + lighting.userWarmthBoost * 0.22,
+      0.16,
+      0.56
+    );
 
-    // 悬停/拖拽柔和暖金光环
+    // 悬停/拖拽柔和光学暖金光环
     if (comp.hoverAmount > 0.02) {
-      ctx.save();
-      const glowY = drawY - this.getCompanionHalfHeight(comp.kind);
-      const glowR = 28 + comp.hoverAmount * 6;
-      const halo = ctx.createRadialGradient(comp.x, glowY, 4, comp.x, glowY, glowR);
-      halo.addColorStop(0, `rgba(255, 244, 196, ${(0.34 * comp.hoverAmount).toFixed(3)})`);
-      halo.addColorStop(0.55, `rgba(255, 224, 138, ${(0.18 * comp.hoverAmount).toFixed(3)})`);
-      halo.addColorStop(1, 'rgba(255, 224, 138, 0)');
-      ctx.fillStyle = halo;
-      ctx.beginPath();
-      ctx.arc(comp.x, glowY, glowR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
+      const glowY = drawY - this.getCompanionHalfHeight(comp.kind) * 1.06;
+      drawOpticalGlow(ctx, comp.x, glowY, 34 + comp.hoverAmount * 8, '#ffe08a', 0.42 * comp.hoverAmount, false);
     }
 
-    // 柔和冰蓝雪地/窗底接触微阴影（被推滑或抛物脱身时贴于下方底雪随离地高度柔淡）
-    if (comp.surface !== 'air' && comp.state !== 'climb-ladder') {
-      const shadowY = comp.state === 'plow-pushed' ? comp.plowPushBaseGroundY + 1 : comp.y + 1;
-      const liftHeight = comp.state === 'plow-pushed' ? Math.max(0, comp.plowPushLiftY) : comp.hopOffset;
-      const hopFade = clamp(1 - liftHeight / 48, 0.2, 1);
-      ctx.save();
-      ctx.fillStyle =
-        comp.surface === 'window-bottom'
-          ? `rgba(74, 114, 166, ${(0.24 * hopFade * comp.popScale).toFixed(3)})`
-          : `rgba(116, 156, 202, ${(0.26 * hopFade * comp.popScale).toFixed(3)})`;
-      ctx.beginPath();
-      ctx.ellipse(
-        comp.x,
-        shadowY,
-        (comp.bellySliding ? 18 : comp.state === 'nap' ? 15 : 13) * hopFade * comp.popScale,
-        3.6 * hopFade * comp.popScale,
-        0,
-        0,
-        Math.PI * 2
-      );
-      ctx.fill();
-      ctx.restore();
+    // 2.5D 双层真实雪面接触阴影（外层冰蓝环境影 + 紧贴脚底的深色接触 AO 核，随离地高度自然缩小淡出！）
+    if (comp.state !== 'climb-ladder' && comp.state !== 'dragged') {
+      const isAirJump = comp.state === 'plow-jump';
+      const shadowY =
+        comp.state === 'plow-pushed' || isAirJump
+          ? comp.plowPushBaseGroundY + 1.2
+          : comp.y + 1.2;
+      const liftHeight =
+        comp.state === 'plow-pushed' || isAirJump
+          ? Math.max(0, shadowY - drawY)
+          : comp.surface === 'air'
+            ? 38
+            : comp.hopOffset;
+      const hopFade = clamp(1 - liftHeight / 62, 0.14, 1);
+      const baseRx = (comp.bellySliding ? 20 : comp.state === 'nap' ? 16.5 : 14.2) * hopFade * comp.popScale;
+      const baseRy = 4.2 * hopFade * comp.popScale;
+      const [sr, sg, sb] = lighting.shadowTintRgb;
+
+      if (comp.surface !== 'air' || isAirJump) {
+        ctx.save();
+        // 外层柔和环境闭塞影
+        const outerRx = baseRx * 1.38;
+        const outerGrad = ctx.createRadialGradient(comp.x, shadowY, 1, comp.x, shadowY, outerRx);
+        outerGrad.addColorStop(
+          0,
+          comp.surface === 'window-bottom'
+            ? `rgba(42, 68, 112, ${(0.34 * hopFade * comp.popScale).toFixed(3)})`
+            : `rgba(${sr}, ${Math.min(126, sg + 22)}, ${Math.min(176, sb + 46)}, ${(0.34 * hopFade * comp.popScale).toFixed(3)})`
+        );
+        outerGrad.addColorStop(0.58, `rgba(108, 146, 196, ${(0.14 * hopFade * comp.popScale).toFixed(3)})`);
+        outerGrad.addColorStop(1, 'rgba(108, 146, 196, 0)');
+        ctx.fillStyle = outerGrad;
+        ctx.beginPath();
+        ctx.ellipse(comp.x, shadowY + 0.5, outerRx, baseRy * 1.32, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 紧贴脚底的高密度接触 AO 核心影（彻底消除贴纸浮空感！）
+        const coreRx = baseRx * 0.8;
+        const coreGrad = ctx.createRadialGradient(comp.x, shadowY - 0.3, 0.5, comp.x, shadowY - 0.3, coreRx);
+        coreGrad.addColorStop(0, `rgba(22, 38, 70, ${(0.44 * hopFade * comp.popScale).toFixed(3)})`);
+        coreGrad.addColorStop(0.65, `rgba(46, 72, 114, ${(0.18 * hopFade * comp.popScale).toFixed(3)})`);
+        coreGrad.addColorStop(1, 'rgba(46, 72, 114, 0)');
+        ctx.fillStyle = coreGrad;
+        ctx.beginPath();
+        ctx.ellipse(comp.x, shadowY - 0.2, coreRx, baseRy * 0.7, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
     }
 
-    // 主角色矢量帧动画
+    // 主角色 2.5D 微缩手办矢量帧动画
     ctx.save();
     const isNapping = comp.state === 'nap';
-    const breathAmp = isNapping ? 0.042 : 0.024;
+    const breathAmp = isNapping ? 0.044 : 0.026;
     const breathScaleY = (isNapping ? 0.88 : 1) + Math.sin(comp.breathPhase) * breathAmp;
-    const breathScaleX = (isNapping ? 1.12 : 1) - Math.sin(comp.breathPhase) * (breathAmp * 0.6);
-    const walkBob =
-      (comp.state === 'walk' && !comp.bellySliding) || comp.state === 'admire-tree'
-        ? Math.abs(Math.sin(comp.walkPhase)) * 2.2
-        : comp.state === 'roll-snowball'
-          ? Math.abs(Math.sin(comp.walkPhase)) * 1.4
-          : 0;
+    const breathScaleX = (isNapping ? 1.12 : 1) - Math.sin(comp.breathPhase) * (breathAmp * 0.65);
+    const isWalking = (comp.state === 'walk' && !comp.bellySliding) || comp.state === 'admire-tree';
+    const walkSin = Math.abs(Math.sin(comp.walkPhase));
+    const walkBob = isWalking
+      ? walkSin * 2.4
+      : comp.state === 'roll-snowball'
+        ? walkSin * 1.5
+        : 0;
+    // 走路/弹跳细腻软体 squash & stretch 形变
+    const strideStretchY = isWalking ? 1 + (walkSin - 0.5) * 0.055 : 1;
+    const strideStretchX = isWalking ? 1 - (walkSin - 0.5) * 0.045 : 1;
+
     const waddleTilt =
       comp.state === 'walk' && !comp.bellySliding
-        ? Math.sin(comp.walkPhase) * (comp.kind === 'penguin' ? 0.095 : 0.055)
+        ? Math.sin(comp.walkPhase) * (comp.kind === 'penguin' ? 0.098 : 0.058)
         : comp.state === 'celebrate' || comp.state === 'dance' || comp.state === 'cheer'
-          ? Math.sin(comp.walkPhase * 1.2) * 0.11
+          ? Math.sin(comp.walkPhase * 1.2) * 0.115
           : comp.state === 'greet'
-            ? Math.sin(comp.stateElapsed * 6) * 0.09
+            ? Math.sin(comp.stateElapsed * 6) * 0.095
             : comp.hitReactTimer > 0
               ? Math.sin(comp.hitReactTimer * 32) * 0.14
               : 0;
@@ -3555,7 +3824,7 @@ export class ChristmasCompanionSystem {
 
     // 遇铲雪车高跃空翻时绕角色重心旋转！
     if (comp.state === 'plow-jump') {
-      const halfH = this.getCompanionHalfHeight(comp.kind);
+      const halfH = this.getCompanionHalfHeight(comp.kind) * 1.08;
       ctx.translate(comp.x, drawY - halfH);
       ctx.rotate(comp.plowJumpAngle);
       ctx.translate(0, halfH);
@@ -3564,66 +3833,90 @@ export class ChristmasCompanionSystem {
       ctx.rotate(comp.dragTilt + waddleTilt + lookUpTilt + comp.spinAngle * 0.12);
     }
 
+    const figurineScale = 1.08;
     const spinFlipScale = comp.spinAngle !== 0 ? Math.cos(comp.spinAngle) : 1;
-    const facingScale = comp.facing * (Math.abs(spinFlipScale) < 0.25 ? (spinFlipScale >= 0 ? 0.25 : -0.25) : spinFlipScale);
+    const facingScale =
+      comp.facing *
+      (Math.abs(spinFlipScale) < 0.25 ? (spinFlipScale >= 0 ? 0.25 : -0.25) : spinFlipScale);
     ctx.scale(
-      facingScale * comp.squashX * breathScaleX * comp.popScale,
-      comp.squashY * breathScaleY * comp.popScale
+      facingScale * comp.squashX * breathScaleX * strideStretchX * comp.popScale * figurineScale,
+      comp.squashY * breathScaleY * strideStretchY * comp.popScale * figurineScale
     );
 
     switch (comp.kind) {
       case 'penguin':
-        this.drawPenguinCompanion(ctx, comp, timeSec);
+        this.drawPenguinCompanion(ctx, comp, timeSec, localKeyDir, warmStrength);
         break;
       case 'reindeer':
-        this.drawReindeerCompanion(ctx, comp, timeSec);
+        this.drawReindeerCompanion(ctx, comp, timeSec, localKeyDir, warmStrength);
         break;
       case 'polar-bear':
-        this.drawPolarBearCompanion(ctx, comp, timeSec);
+        this.drawPolarBearCompanion(ctx, comp, timeSec, localKeyDir, warmStrength);
         break;
       case 'elf':
-        this.drawElfCompanion(ctx, comp, timeSec);
+        this.drawElfCompanion(ctx, comp, timeSec, localKeyDir, warmStrength);
         break;
       case 'gingerbread':
-        this.drawGingerbreadCompanion(ctx, comp, timeSec);
+        this.drawGingerbreadCompanion(ctx, comp, timeSec, localKeyDir, warmStrength);
         break;
     }
 
-    // 打雪仗蓄力时手里捧着一颗纯白小雪球
+    // 打雪仗蓄力时手里捧着一颗 2.5D 立体纯白小雪球
     if (comp.state === 'snowball-fight' && comp.fightWindup > 0.05) {
       const holdX = 10 - comp.fightWindup * 6;
       const holdY = -18 - comp.fightWindup * 6;
-      this.drawShadedSnowball(ctx, holdX, holdY, 4.4);
+      this.drawShadedSnowball(ctx, holdX, holdY, 4.6);
     }
 
-    // 互相递小礼物 / 分享拐杖糖时手里捧着的精致道具！
+    // 互相递小礼物 / 分享拐杖糖时手里捧着的 2.5D 立体微缩道具！
     if (comp.state === 'share-gift') {
       const reach = Math.sin(clamp(comp.stateElapsed / 1.4, 0, 1) * Math.PI) * 4.5;
-      const propX = 11.5 + reach;
+      const propX = 11.8 + reach;
       const propY = -17.5;
       if (comp.socialProp === 'gift') {
         ctx.save();
         ctx.translate(propX, propY);
-        ctx.fillStyle = '#ef4444';
-        traceRoundedRect(ctx, -4.5, -4.2, 9.0, 8.0, 1.5);
+        const boxG = ctx.createLinearGradient(-4.6, -4.4, 4.8, 4.2);
+        boxG.addColorStop(0, '#ff6464');
+        boxG.addColorStop(0.55, '#dc2626');
+        boxG.addColorStop(1, '#8c141c');
+        ctx.fillStyle = boxG;
+        traceRoundedRect(ctx, -4.6, -4.4, 9.2, 8.4, 1.8);
         ctx.fill();
-        ctx.fillStyle = '#fbbf24';
-        ctx.fillRect(-1.0, -4.2, 2.0, 8.0);
-        ctx.fillRect(-4.5, -0.8, 9.0, 1.8);
+        const ribG = ctx.createLinearGradient(-4.6, -4.4, 4.6, 4.4);
+        ribG.addColorStop(0, '#fff3b0');
+        ribG.addColorStop(0.5, '#fbbf24');
+        ribG.addColorStop(1, '#b45309');
+        ctx.fillStyle = ribG;
+        ctx.fillRect(-1.05, -4.4, 2.1, 8.4);
+        ctx.fillRect(-4.6, -0.9, 9.2, 1.9);
+        ctx.strokeStyle = '#fde68a';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.ellipse(-1.8, -5.3, 2.0, 1.15, -0.35, 0, Math.PI * 2);
+        ctx.ellipse(1.8, -5.3, 2.0, 1.15, 0.35, 0, Math.PI * 2);
+        ctx.stroke();
         ctx.restore();
       } else {
         ctx.save();
         ctx.translate(propX, propY);
+        ctx.strokeStyle = '#991b1b';
+        ctx.lineWidth = 3.0;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(0.4, 5.8);
+        ctx.lineTo(0.4, -2.2);
+        ctx.arc(-2.1, -2.2, 2.5, 0, Math.PI, true);
+        ctx.stroke();
         ctx.strokeStyle = '#ef4444';
         ctx.lineWidth = 2.4;
-        ctx.lineCap = 'round';
         ctx.beginPath();
         ctx.moveTo(0, 5.5);
         ctx.lineTo(0, -2.5);
         ctx.arc(-2.5, -2.5, 2.5, 0, Math.PI, true);
         ctx.stroke();
         ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.2;
+        ctx.lineWidth = 1.25;
         ctx.beginPath();
         ctx.moveTo(-1, 2.6);
         ctx.lineTo(1, 1.6);
@@ -3636,16 +3929,24 @@ export class ChristmasCompanionSystem {
 
     ctx.restore();
 
-    // 自主推滚中的渐变大雪球
+    // 自主推滚中的 2.5D 立体渐变大雪球（带双层雪面接触影）
     if (comp.state === 'roll-snowball' && comp.rollingBall) {
       const b = comp.rollingBall;
-      const bx = comp.x + comp.facing * (13 + b.radius);
+      const bx = comp.x + comp.facing * (14 + b.radius);
       const by = comp.y - b.radius + 1.5;
 
       ctx.save();
-      ctx.fillStyle = 'rgba(116, 156, 202, 0.24)';
+      const sOuter = ctx.createRadialGradient(bx, comp.y + 1.2, 1, bx, comp.y + 1.2, b.radius * 1.22);
+      sOuter.addColorStop(0, 'rgba(66, 102, 152, 0.34)');
+      sOuter.addColorStop(0.65, 'rgba(116, 156, 202, 0.14)');
+      sOuter.addColorStop(1, 'rgba(116, 156, 202, 0)');
+      ctx.fillStyle = sOuter;
       ctx.beginPath();
-      ctx.ellipse(bx, comp.y + 1, b.radius * 0.9, 3.2, 0, 0, Math.PI * 2);
+      ctx.ellipse(bx, comp.y + 1.2, b.radius * 1.22, 4.2, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(28, 48, 82, 0.34)';
+      ctx.beginPath();
+      ctx.ellipse(bx, comp.y + 0.8, b.radius * 0.68, 2.1, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
 
@@ -3653,17 +3954,21 @@ export class ChristmasCompanionSystem {
     }
   }
 
-  // ==================== 5 位非雪人童话质感矢量角色绘制 ====================
+  // ==================== 5 位 2.5D 电影微缩手办 / 软萌厚涂立体角色绘制 ====================
 
-  /** 1. 戴暖耳罩企鹅（摇摆走路 + 滑肚皮冲刺 + 爬低窗梯） */
+  /** 1. 2.5D 软绒立领围巾暖耳罩企鹅（远近肢体分层 + 球面绒光 + 织纹围巾 + 立体珊瑚喙） */
   private drawPenguinCompanion(
     ctx: CanvasRenderingContext2D,
     comp: CompanionEntity,
-    _timeSec: number
+    _timeSec: number,
+    keyDir: number,
+    warmStrength: number
   ): void {
     const stride = Math.sin(comp.walkPhase);
     const isBlinking = comp.blinkDuration > 0 || comp.state === 'nap';
     const isSliding = comp.bellySliding && comp.state === 'walk';
+    const knitPat = getKnitWoolPattern(ctx);
+    const kx = keyDir * 3.8;
 
     ctx.save();
     if (isSliding) {
@@ -3676,36 +3981,6 @@ export class ChristmasCompanionSystem {
         ? Math.sin(comp.walkPhase * 1.15) * 3.2
         : stride * 2.8;
     const footR = -footL;
-    ctx.fillStyle = '#ff8c24';
-    ctx.beginPath();
-    ctx.ellipse(-4.2 + footL * 0.5, -2.0 + Math.max(0, -footL * 0.3), 4.6, 2.3, 0.08, 0, Math.PI * 2);
-    ctx.ellipse(4.8 + footR * 0.5, -2.0 + Math.max(0, -footR * 0.3), 4.6, 2.3, -0.08, 0, Math.PI * 2);
-    ctx.fill();
-
-    const bodyGrad = ctx.createRadialGradient(-3, -24, 2, 0, -17, 17);
-    bodyGrad.addColorStop(0, '#3a5078');
-    bodyGrad.addColorStop(0.6, '#243554');
-    bodyGrad.addColorStop(1, '#18243b');
-    ctx.fillStyle = bodyGrad;
-    ctx.beginPath();
-    ctx.ellipse(0, -16.5, 12.2, 14.5, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    const bellyGrad = ctx.createRadialGradient(2, -16, 1, 2, -14, 11);
-    bellyGrad.addColorStop(0, '#ffffff');
-    bellyGrad.addColorStop(0.75, '#f6faff');
-    bellyGrad.addColorStop(1, '#d3e6fa');
-    ctx.fillStyle = bellyGrad;
-    ctx.beginPath();
-    ctx.ellipse(2.2, -14.2, 8.2, 10.6, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(0.5, -24.2, 5.2, 0, Math.PI * 2);
-    ctx.arc(4.8, -24.2, 4.8, 0, Math.PI * 2);
-    ctx.fill();
-
     const flap =
       comp.state === 'dragged' ||
       comp.state === 'celebrate' ||
@@ -3718,68 +3993,229 @@ export class ChristmasCompanionSystem {
         : isSliding
           ? -0.75
           : stride * 0.25;
+
+    // 1. 远侧脚蹼（压暗退后，营造 2.5D 空间纵深）
+    this.draw3DPenguinFoot(ctx, -4.4 + footL * 0.5, -2.0 + Math.max(0, -footL * 0.3), 0.1, true);
+
+    // 2. 远侧小翅膀（略暗退后）
     ctx.save();
-    ctx.translate(-9.5, -18.5);
+    ctx.translate(-9.4, -18.5);
     ctx.rotate(0.32 + flap);
-    ctx.fillStyle = '#20304d';
+    const farWingG = ctx.createLinearGradient(-3, -2, 3, 9);
+    farWingG.addColorStop(0, '#273a5e');
+    farWingG.addColorStop(0.6, '#17253e');
+    farWingG.addColorStop(1, '#0d1628');
+    ctx.fillStyle = farWingG;
     ctx.beginPath();
-    ctx.ellipse(0, 4.2, 3.2, 7.2, 0.2, 0, Math.PI * 2);
+    ctx.ellipse(0, 4.2, 3.3, 7.3, 0.22, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
 
+    // 3. 近侧立体珊瑚橘圆脚蹼（带暖顶高光与暗底面）
+    this.draw3DPenguinFoot(ctx, 4.8 + footR * 0.5, -1.9 + Math.max(0, -footR * 0.3), -0.08, false);
+
+    // 4. 3D 球面绒黑蓝圆润企鹅身体（暖金受光 + 冷蓝夜空背光 Rim Light）
+    const bodyGrad = ctx.createRadialGradient(kx - 1.5, -24.5, 1.8, 0, -16.5, 16.5);
+    bodyGrad.addColorStop(0.0, '#4f6fa6');
+    bodyGrad.addColorStop(0.35, '#334b76');
+    bodyGrad.addColorStop(0.72, '#1c2c4a');
+    bodyGrad.addColorStop(1.0, '#0f182c');
+    ctx.fillStyle = bodyGrad;
+    ctx.beginPath();
+    ctx.ellipse(0, -16.8, 12.4, 14.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 背光冷冰蓝柔和边缘光（Rim Light）
     ctx.save();
-    ctx.translate(9.6, -18.0);
-    ctx.rotate(-0.28 - flap);
-    ctx.fillStyle = '#263859';
     ctx.beginPath();
-    ctx.ellipse(0, 3.8, 2.8, 6.4, -0.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
-    const eyeOffX = comp.lookX * 0.9 * comp.facing;
-    const eyeOffY = comp.lookY * 0.7;
-    this.drawCuteEyes(ctx, 0.4 + eyeOffX, -24.8 + eyeOffY, 5.6 + eyeOffX, -24.8 + eyeOffY, isBlinking, 1.6);
-
-    const blushA = comp.shyBlushTimer > 0 ? 0.82 : 0.58;
-    ctx.fillStyle = `rgba(255, 130, 152, ${blushA})`;
+    ctx.ellipse(0, -16.8, 12.4, 14.8, 0, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.strokeStyle = 'rgba(176, 214, 255, 0.34)';
+    ctx.lineWidth = 2.0;
     ctx.beginPath();
-    ctx.ellipse(-1.4, -22.5, 2.0, 1.2, 0, 0, Math.PI * 2);
-    ctx.ellipse(7.2, -22.5, 1.8, 1.1, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.fillStyle = '#ff9224';
-    ctx.beginPath();
-    ctx.moveTo(2.4, -23.6);
-    ctx.lineTo(7.8, -22.2);
-    ctx.lineTo(2.6, -20.8);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.strokeStyle = '#dc2626';
-    ctx.lineWidth = 2.6;
-    ctx.beginPath();
-    ctx.arc(0.4, -24.5, 10.6, Math.PI * 1.08, Math.PI * 1.94);
+    ctx.ellipse(-keyDir * 1.4, -17.8, 11.8, 14.0, 0, 0, Math.PI * 2);
     ctx.stroke();
 
-    for (const mx of [-9.4, 9.8]) {
-      ctx.fillStyle = '#ef4444';
+    // 暖金主光柔和侧受光层
+    const warmWash = ctx.createRadialGradient(kx * 1.3 + 2, -25, 1, kx + 1, -21, 13);
+    warmWash.addColorStop(0, `rgba(255, 224, 170, ${(warmStrength * 0.32).toFixed(3)})`);
+    warmWash.addColorStop(1, 'rgba(255, 224, 170, 0)');
+    ctx.fillStyle = warmWash;
+    ctx.fillRect(-14, -34, 28, 34);
+    ctx.restore();
+
+    // 5. 立体奶油白凸肚皮（饱满球面渐变 + 顶部柔和暖光 + 底部冷蓝次表面过渡）
+    const bellyGrad = ctx.createRadialGradient(2.2 + kx * 0.5, -17.8, 1.2, 2.2, -13.5, 11.4);
+    bellyGrad.addColorStop(0.0, '#ffffff');
+    bellyGrad.addColorStop(0.45, '#fdfeff');
+    bellyGrad.addColorStop(0.78, '#e3effc');
+    bellyGrad.addColorStop(1.0, '#b9d2ee');
+    ctx.fillStyle = bellyGrad;
+    ctx.beginPath();
+    ctx.ellipse(2.2, -14.2, 8.5, 10.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 软绒心形白脸罩（细腻立体过渡，非平白圆块）
+    const faceGrad = ctx.createRadialGradient(2.8 + kx * 0.3, -25.4, 1.0, 2.6, -24.0, 7.6);
+    faceGrad.addColorStop(0.0, '#ffffff');
+    faceGrad.addColorStop(0.68, '#f5faff');
+    faceGrad.addColorStop(1.0, '#d2e4f8');
+    ctx.fillStyle = faceGrad;
+    ctx.beginPath();
+    ctx.arc(0.4, -24.4, 5.3, 0, Math.PI * 2);
+    ctx.arc(4.9, -24.4, 4.9, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 6. 3D 织纹立体红围巾（含颈部/胸口 AO 投影 + 针织毛绒肌理 + 飘尾）
+    this.draw3DPlushScarf(ctx, -19.2, 9.2, 3.8, '#e03131', '#8a1620', '#ff7a7a', '#fcd34d', stride, knitPat);
+
+    // 7. 近侧立体翅膀（带肩窝接触投影 + 暖亮受光棱）
+    ctx.save();
+    ctx.fillStyle = 'rgba(12, 20, 38, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(9.2, -14.8, 3.2, 6.2, -0.22 - flap * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.translate(9.6, -18.2);
+    ctx.rotate(-0.28 - flap);
+    const nearWingG = ctx.createRadialGradient(-0.8, 1.5, 0.8, 0, 4.2, 7.6);
+    nearWingG.addColorStop(0, '#49689c');
+    nearWingG.addColorStop(0.55, '#273b60');
+    nearWingG.addColorStop(1, '#142038');
+    ctx.fillStyle = nearWingG;
+    ctx.beginPath();
+    ctx.ellipse(0, 3.9, 3.0, 6.7, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(202, 228, 255, 0.35)';
+    ctx.lineWidth = 0.85;
+    ctx.beginPath();
+    ctx.arc(0.4, 3.8, 5.2, -0.8, 0.8);
+    ctx.stroke();
+    ctx.restore();
+
+    // 8. 双高光灵动黑宝石眼 + 柔光径向腮红
+    const eyeOffX = comp.lookX * 0.9 * comp.facing;
+    const eyeOffY = comp.lookY * 0.7;
+    this.drawGlossyEyes(ctx, 0.3 + eyeOffX, -24.8 + eyeOffY, 5.6 + eyeOffX, -24.8 + eyeOffY, isBlinking, 1.65, keyDir);
+    const blushA = comp.shyBlushTimer > 0 ? 0.72 : 0.44;
+    this.drawSoftBlush(ctx, -1.6, -22.5, 2.5, 1.5, blushA);
+    this.drawSoftBlush(ctx, 7.4, -22.5, 2.3, 1.4, blushA);
+
+    // 9. 立体光泽珊瑚橘圆锥小嘴（带脸颊投影 + 上脊高光 + 下唇暗面）
+    ctx.fillStyle = 'rgba(104, 72, 62, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(4.6, -20.8, 2.9, 1.25, 0.08, 0, Math.PI * 2);
+    ctx.fill();
+    const beakG = ctx.createLinearGradient(2.4, -24.0, 6.2, -20.4);
+    beakG.addColorStop(0.0, '#ffd480');
+    beakG.addColorStop(0.35, '#ff942e');
+    beakG.addColorStop(0.8, '#e05818');
+    beakG.addColorStop(1.0, '#a6380a');
+    ctx.fillStyle = beakG;
+    ctx.beginPath();
+    ctx.moveTo(2.1, -23.7);
+    ctx.quadraticCurveTo(5.8, -23.4, 8.3, -22.1);
+    ctx.quadraticCurveTo(5.6, -20.4, 2.4, -20.7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 248, 224, 0.76)';
+    ctx.beginPath();
+    ctx.ellipse(4.3, -22.8, 1.45, 0.55, 0.16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 10. 立体毛绒双耳罩（头顶接触投影 + 高光红漆头箍 + 多簇蓬松毛绒耳包）
+    ctx.strokeStyle = 'rgba(18, 24, 42, 0.34)';
+    ctx.lineWidth = 3.4;
+    ctx.beginPath();
+    ctx.arc(0.4, -23.9, 10.6, Math.PI * 1.1, Math.PI * 1.92);
+    ctx.stroke();
+
+    const bandG = ctx.createLinearGradient(-10, -35, 10, -25);
+    bandG.addColorStop(0, '#ff6b6b');
+    bandG.addColorStop(0.5, '#dc2626');
+    bandG.addColorStop(1, '#88131d');
+    ctx.strokeStyle = bandG;
+    ctx.lineWidth = 2.8;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(0.4, -24.6, 10.8, Math.PI * 1.07, Math.PI * 1.94);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 232, 220, 0.55)';
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.arc(0.4, -25.1, 11.0, Math.PI * 1.24, Math.PI * 1.72);
+    ctx.stroke();
+
+    for (const [mx, isFar] of [
+      [-9.6, true],
+      [9.9, false],
+    ] as const) {
+      // 耳包压在头侧的 AO 投影
+      ctx.fillStyle = 'rgba(16, 24, 44, 0.28)';
       ctx.beginPath();
-      ctx.arc(mx, -24.6, 3.9, 0, Math.PI * 2);
+      ctx.arc(mx + (isFar ? 1.2 : -1.1), -24.1, 4.1, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = '#fca5a5';
+      // 外圈奶油白绒毛边
+      ctx.fillStyle = isFar ? '#d4e2f2' : '#fff6ee';
+      for (let k = 0; k < 5; k++) {
+        const ang = (k / 5) * Math.PI * 2;
+        ctx.beginPath();
+        ctx.arc(mx + Math.cos(ang) * 1.6, -24.6 + Math.sin(ang) * 1.8, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // 立体球面红绒耳罩芯
+      const muffG = ctx.createRadialGradient(mx - 1.2, -26.0, 0.5, mx, -24.6, 4.2);
+      muffG.addColorStop(0, isFar ? '#f87171' : '#ff9ca0');
+      muffG.addColorStop(0.45, isFar ? '#c81e2b' : '#ef3842');
+      muffG.addColorStop(1, '#78101c');
+      ctx.fillStyle = muffG;
       ctx.beginPath();
-      ctx.arc(mx - 1.0, -25.8, 1.3, 0, Math.PI * 2);
+      ctx.arc(mx, -24.6, 3.6, 0, Math.PI * 2);
       ctx.fill();
     }
 
     ctx.restore();
   }
 
-  /** 3. 发光红鼻子鹿角铃铛驯鹿（支持红鼻高光欢跳！） */
+  private draw3DPenguinFoot(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    rot: number,
+    isFar: boolean
+  ): void {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(rot);
+    const fg = ctx.createLinearGradient(0, -2.5, 0, 2.5);
+    if (isFar) {
+      fg.addColorStop(0, '#eb8624');
+      fg.addColorStop(0.65, '#c45b12');
+      fg.addColorStop(1, '#7d3206');
+    } else {
+      fg.addColorStop(0, '#ffbe66');
+      fg.addColorStop(0.45, '#ff8920');
+      fg.addColorStop(1, '#b8480a');
+    }
+    ctx.fillStyle = fg;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 4.8, 2.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (!isFar) {
+      ctx.fillStyle = 'rgba(255, 244, 214, 0.52)';
+      ctx.beginPath();
+      ctx.ellipse(-0.6, -0.8, 2.2, 0.75, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  /** 2. 2.5D 毛绒自发光红鼻子驯鹿（立体分叉木角 + 金属拉丝金铃 + 真实光学红鼻光晕！） */
   private drawReindeerCompanion(
     ctx: CanvasRenderingContext2D,
     comp: CompanionEntity,
-    timeSec: number
+    timeSec: number,
+    keyDir: number,
+    warmStrength: number
   ): void {
     const stride = Math.sin(comp.walkPhase);
     const isBlinking = comp.blinkDuration > 0 || comp.state === 'nap';
@@ -3792,143 +4228,279 @@ export class ChristmasCompanionSystem {
       comp.state === 'climb-ladder'
         ? stride * 3.4
         : 0;
+    const brassPat = getBrushedBrassPattern(ctx);
+    const kx = keyDir * 3.4;
 
-    ctx.fillStyle = '#f8e6ce';
+    // 1. 蓬松立体奶油小尾巴
+    const tailY = -13.6 + Math.sin(timeSec * 8 + comp.breathPhase) * 1.0;
+    const tailG = ctx.createRadialGradient(-11.8, tailY - 1.0, 0.5, -11.2, tailY, 3.8);
+    tailG.addColorStop(0, '#fff9ee');
+    tailG.addColorStop(0.65, '#f0d8b6');
+    tailG.addColorStop(1, '#ba9062');
+    ctx.fillStyle = tailG;
     ctx.beginPath();
-    ctx.ellipse(-11.2, -13.5 + Math.sin(timeSec * 8 + comp.breathPhase) * 1.0, 3.4, 2.3, -0.5, 0, Math.PI * 2);
+    ctx.ellipse(-11.2, tailY, 3.6, 2.5, -0.45, 0, Math.PI * 2);
     ctx.fill();
 
-    const legs: Array<{ x: number; off: number; color: string }> = [
-      { x: -6.8, off: -legSwing, color: '#8f5226' },
-      { x: 3.4, off: legSwing, color: '#8f5226' },
-      { x: -4.2, off: legSwing, color: '#b87139' },
-      { x: 6.2, off: -legSwing, color: '#b87139' },
-    ];
-    for (const lg of legs) {
-      ctx.strokeStyle = lg.color;
-      ctx.lineWidth = 3.2;
+    // 2. 远侧双腿（深暖棕退后）+ 远侧小鹿角（纵深分离）
+    const drawLeg = (lx: number, off: number, isFar: boolean) => {
+      const fx = lx + off * 0.75;
+      const lg = ctx.createLinearGradient(lx - 2, -11, fx + 2, -2);
+      if (isFar) {
+        lg.addColorStop(0, '#80471e');
+        lg.addColorStop(1, '#572d10');
+      } else {
+        lg.addColorStop(0, '#d88e4c');
+        lg.addColorStop(0.55, '#b6692e');
+        lg.addColorStop(1, '#7c4118');
+      }
+      ctx.strokeStyle = lg;
+      ctx.lineWidth = isFar ? 3.1 : 3.45;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(lg.x, -10.5);
-      ctx.lineTo(lg.x + lg.off * 0.75, -2.0);
+      ctx.moveTo(lx, -10.6);
+      ctx.lineTo(fx, -2.1);
       ctx.stroke();
-      ctx.fillStyle = '#4a2a14';
+      // 立体圆润光泽小蹄
+      const hoofG = ctx.createRadialGradient(fx - 0.5, -2.2, 0.3, fx, -1.5, 2.2);
+      hoofG.addColorStop(0, isFar ? '#5a3a22' : '#734a2c');
+      hoofG.addColorStop(1, '#261409');
+      ctx.fillStyle = hoofG;
       ctx.beginPath();
-      ctx.arc(lg.x + lg.off * 0.75, -1.6, 1.85, 0, Math.PI * 2);
+      ctx.ellipse(fx + 0.3, -1.5, 2.15, 1.65, 0, 0, Math.PI * 2);
       ctx.fill();
-    }
+    };
 
-    const bodyGrad = ctx.createRadialGradient(0, -16, 2, -1, -13, 13);
-    bodyGrad.addColorStop(0, '#cf884a');
-    bodyGrad.addColorStop(0.7, '#b26b32');
-    bodyGrad.addColorStop(1, '#8c4f21');
+    drawLeg(-6.9, -legSwing, true);
+    drawLeg(3.3, legSwing, true);
+
+    // 远侧立体分叉木角
+    this.draw3DAntler(ctx, 1.2, -31.0, -1, true);
+
+    // 3. 饱满焦糖毛绒球面身躯（受光暖焦糖 → 饱和暗面 → 背光冷蓝缘）
+    const bodyGrad = ctx.createRadialGradient(kx - 1.2, -16.8, 1.8, -0.5, -13.0, 12.6);
+    bodyGrad.addColorStop(0.0, '#e8a463');
+    bodyGrad.addColorStop(0.45, '#c4793c');
+    bodyGrad.addColorStop(0.82, '#8d4d1f');
+    bodyGrad.addColorStop(1.0, '#623010');
     ctx.fillStyle = bodyGrad;
     ctx.beginPath();
-    ctx.ellipse(-0.5, -13.2, 10.6, 7.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(-0.5, -13.4, 10.8, 7.8, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = '#f4dcb8';
+    // 柔白奶油绒胸毛（带上方项圈投影）
+    const chestG = ctx.createRadialGradient(2.8, -12.6, 0.8, 2.4, -11.4, 6.2);
+    chestG.addColorStop(0, '#fff7e8');
+    chestG.addColorStop(0.65, '#f0d4ae');
+    chestG.addColorStop(1, '#c69a6b');
+    ctx.fillStyle = chestG;
     ctx.beginPath();
-    ctx.ellipse(2.2, -11.4, 5.5, 3.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(2.4, -11.4, 5.7, 3.8, 0.1, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.strokeStyle = '#dc2626';
-    ctx.lineWidth = 3.2;
+    // 4. 近侧双腿（带腿根投影）
+    drawLeg(-4.1, legSwing, false);
+    drawLeg(6.1, -legSwing, false);
+
+    // 5. 立体皮质红项圈（含下缘投影 + 金属拉丝 3D 金铃铛）
+    ctx.strokeStyle = 'rgba(48, 20, 10, 0.35)';
+    ctx.lineWidth = 4.2;
     ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(2.1, -17.9);
+    ctx.lineTo(9.4, -14.8);
+    ctx.stroke();
+
+    const colG = ctx.createLinearGradient(2, -19, 9.5, -15);
+    colG.addColorStop(0, '#ff5c5c');
+    colG.addColorStop(0.5, '#d6242b');
+    colG.addColorStop(1, '#82101a');
+    ctx.strokeStyle = colG;
+    ctx.lineWidth = 3.3;
     ctx.beginPath();
     ctx.moveTo(2.0, -18.6);
     ctx.lineTo(9.4, -15.4);
     ctx.stroke();
 
     const bellSwing = Math.sin(comp.walkPhase) * 1.4;
-    ctx.fillStyle = '#fbbf24';
+    const bellX = 9.5 + bellSwing * 0.4;
+    const bellY = -12.8;
+    // 金铃铛球面金属渐变 + 暗槽 + 拉丝黄铜高光
+    ctx.fillStyle = 'rgba(54, 28, 12, 0.32)';
     ctx.beginPath();
-    ctx.arc(9.4 + bellSwing * 0.4, -13.0, 3.2, 0, Math.PI * 2);
+    ctx.arc(bellX + 0.3, bellY + 1.0, 3.3, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#fef3c7';
+    const bellG = ctx.createRadialGradient(bellX - 1.2, bellY - 1.3, 0.4, bellX, bellY, 3.6);
+    bellG.addColorStop(0.0, '#fffce6');
+    bellG.addColorStop(0.32, '#ffd859');
+    bellG.addColorStop(0.75, '#d9911e');
+    bellG.addColorStop(1.0, '#854d0c');
+    ctx.fillStyle = bellG;
     ctx.beginPath();
-    ctx.arc(8.5 + bellSwing * 0.4, -14.0, 1.0, 0, Math.PI * 2);
+    ctx.arc(bellX, bellY, 3.35, 0, Math.PI * 2);
     ctx.fill();
-
-    ctx.strokeStyle = '#6f411e';
-    ctx.lineWidth = 2.2;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
+    if (brassPat) {
+      ctx.save();
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = brassPat;
+      ctx.beginPath();
+      ctx.arc(bellX, bellY, 3.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.strokeStyle = '#693908';
+    ctx.lineWidth = 0.85;
     ctx.beginPath();
-    ctx.moveTo(1.2, -31.0);
-    ctx.lineTo(-2.4, -39.5);
-    ctx.moveTo(-0.5, -35.0);
-    ctx.lineTo(-5.2, -36.5);
-    ctx.moveTo(-1.5, -37.2);
-    ctx.lineTo(1.2, -40.2);
-    ctx.moveTo(6.2, -31.0);
-    ctx.lineTo(9.5, -39.8);
-    ctx.moveTo(7.8, -35.2);
-    ctx.lineTo(12.2, -36.2);
-    ctx.moveTo(8.6, -37.2);
-    ctx.lineTo(6.2, -40.5);
+    ctx.moveTo(bellX - 1.8, bellY + 1.1);
+    ctx.quadraticCurveTo(bellX, bellY + 2.0, bellX + 1.8, bellY + 1.1);
     ctx.stroke();
-
-    ctx.fillStyle = '#a8622b';
+    ctx.fillStyle = '#fffef2';
     ctx.beginPath();
-    ctx.ellipse(-2.0, -28.2, 3.8, 2.2, -0.4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = '#f3cba4';
-    ctx.beginPath();
-    ctx.ellipse(-1.8, -28.2, 2.1, 1.1, -0.4, 0, Math.PI * 2);
+    ctx.arc(bellX - 1.1, bellY - 1.2, 0.9, 0, Math.PI * 2);
     ctx.fill();
 
-    const headGrad = ctx.createRadialGradient(3, -27, 2, 4.5, -24.5, 9.5);
-    headGrad.addColorStop(0, '#d68f50');
-    headGrad.addColorStop(0.75, '#b66e34');
-    headGrad.addColorStop(1, '#915223');
+    // 6. 近侧立体分叉木角 + 立体毛绒垂耳
+    this.draw3DAntler(ctx, 6.2, -31.0, 1, false);
+
+    ctx.save();
+    ctx.translate(-2.0, -28.4);
+    ctx.rotate(-0.4);
+    const earG = ctx.createRadialGradient(-0.5, -0.8, 0.5, 0, 0, 4.2);
+    earG.addColorStop(0, '#d48a48');
+    earG.addColorStop(1, '#7c4119');
+    ctx.fillStyle = earG;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 4.1, 2.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+    const earInnerG = ctx.createRadialGradient(0.4, 0, 0.3, 0.2, 0, 2.4);
+    earInnerG.addColorStop(0, '#ffd8c4');
+    earInnerG.addColorStop(1, '#d18e76');
+    ctx.fillStyle = earInnerG;
+    ctx.beginPath();
+    ctx.ellipse(0.2, 0.1, 2.25, 1.15, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 7. 3D 球面焦糖毛绒小头 + 颈部接触影 + 鼓嘟嘟立体奶油嘴吻
+    ctx.fillStyle = 'rgba(54, 24, 10, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(4.5, -18.4, 5.5, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    const headGrad = ctx.createRadialGradient(3.2 + kx * 0.5, -28.2, 1.4, 4.5, -24.8, 9.6);
+    headGrad.addColorStop(0.0, '#eda968');
+    headGrad.addColorStop(0.48, '#c77c3e');
+    headGrad.addColorStop(0.85, '#925122');
+    headGrad.addColorStop(1.0, '#693412');
     ctx.fillStyle = headGrad;
     ctx.beginPath();
-    ctx.ellipse(4.5, -25.2, 8.2, 7.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(4.5, -25.4, 8.4, 7.8, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = '#f5dec0';
+    // 嘴吻下微暗影 + 立体浅奶油鼓嘴吻
+    ctx.fillStyle = 'rgba(72, 36, 14, 0.24)';
     ctx.beginPath();
-    ctx.ellipse(9.8, -23.0, 4.2, 3.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(9.8, -21.9, 4.3, 2.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    const muzzleG = ctx.createRadialGradient(9.5, -24.2, 0.8, 9.8, -23.0, 4.9);
+    muzzleG.addColorStop(0, '#fffaf0');
+    muzzleG.addColorStop(0.62, '#f4d9b5');
+    muzzleG.addColorStop(1, '#c89b6e');
+    ctx.fillStyle = muzzleG;
+    ctx.beginPath();
+    ctx.ellipse(9.8, -23.1, 4.4, 3.35, 0, 0, Math.PI * 2);
     ctx.fill();
 
+    // 双高光大眼 + 径向柔腮红
     const eyeOffX = comp.lookX * 0.9 * comp.facing;
     const eyeOffY = comp.lookY * 0.7;
-    this.drawCuteEyes(ctx, 2.8 + eyeOffX, -26.5 + eyeOffY, 7.8 + eyeOffX, -26.5 + eyeOffY, isBlinking, 1.55);
+    this.drawGlossyEyes(ctx, 2.7 + eyeOffX, -26.7 + eyeOffY, 7.9 + eyeOffX, -26.7 + eyeOffY, isBlinking, 1.6, keyDir);
+    this.drawSoftBlush(ctx, 1.6, -24.0, 2.2, 1.35, comp.shyBlushTimer > 0 ? 0.68 : 0.4);
 
-    ctx.fillStyle = `rgba(255, 130, 148, ${comp.shyBlushTimer > 0 ? 0.78 : 0.5})`;
+    // 8. 真实自发光琉璃红鼻子（光学加色暖红辉光照亮周围奶油绒毛 + 琉璃高光珠！）
+    const pranceBoost = comp.reindeerPranceTimer > 0 ? 1.42 : 1.0;
+    const glowPulse = (0.76 + 0.24 * Math.sin(timeSec * 5.2 + comp.breathPhase)) * pranceBoost;
+    const glowR = (10.5 + warmStrength * 4) * pranceBoost;
+    // 红鼻洒在嘴吻奶油绒毛上的暖红次表面微光
+    const bounceLight = ctx.createRadialGradient(12.2, -23.4, 0.5, 11.4, -23.2, 6.8);
+    bounceLight.addColorStop(0, `rgba(255, 72, 92, ${(0.42 * Math.min(1.2, glowPulse)).toFixed(3)})`);
+    bounceLight.addColorStop(1, 'rgba(255, 72, 92, 0)');
+    ctx.fillStyle = bounceLight;
     ctx.beginPath();
-    ctx.ellipse(1.6, -24.0, 1.8, 1.1, 0, 0, Math.PI * 2);
+    ctx.arc(11.4, -23.2, 6.8, 0, Math.PI * 2);
     ctx.fill();
 
-    // 发光鲁道夫红鼻子（欢跳时额外璀璨增亮！）
-    const pranceBoost = comp.reindeerPranceTimer > 0 ? 1.38 : 1.0;
-    const glowPulse = (0.72 + 0.28 * Math.sin(timeSec * 5.2 + comp.breathPhase)) * pranceBoost;
-    const glowR = 8.8 * pranceBoost;
-    const noseGlow = ctx.createRadialGradient(13.0, -23.6, 0.8, 13.0, -23.6, glowR);
-    noseGlow.addColorStop(0, `rgba(255, 68, 88, ${Math.min(0.95, 0.72 * glowPulse).toFixed(3)})`);
-    noseGlow.addColorStop(0.5, `rgba(255, 42, 68, ${Math.min(0.45, 0.28 * glowPulse).toFixed(3)})`);
-    noseGlow.addColorStop(1, 'rgba(255, 42, 68, 0)');
-    ctx.fillStyle = noseGlow;
-    ctx.beginPath();
-    ctx.arc(13.0, -23.6, glowR, 0, Math.PI * 2);
-    ctx.fill();
+    drawOpticalGlow(ctx, 13.0, -23.6, glowR, '#ff334b', Math.min(0.95, 0.72 * glowPulse), comp.reindeerPranceTimer > 0);
 
-    ctx.fillStyle = '#ff2638';
+    const noseG = ctx.createRadialGradient(12.1, -24.6, 0.35, 13.0, -23.6, 3.2);
+    noseG.addColorStop(0.0, '#ffc4cc');
+    noseG.addColorStop(0.28, '#ff2e45');
+    noseG.addColorStop(0.78, '#c80c24');
+    noseG.addColorStop(1.0, '#780412');
+    ctx.fillStyle = noseG;
     ctx.beginPath();
-    ctx.arc(12.8, -23.6, 2.75, 0, Math.PI * 2);
+    ctx.arc(13.0, -23.6, 2.95, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = '#ffd1d6';
+    ctx.fillStyle = '#fff5f7';
     ctx.beginPath();
-    ctx.arc(12.0, -24.5, 0.95, 0, Math.PI * 2);
+    ctx.ellipse(12.0, -24.6, 1.05, 0.72, -0.45, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  /** 4. 戴彩球针织帽与红围巾小白熊（纯白奶油高明度色阶） */
+  private draw3DAntler(
+    ctx: CanvasRenderingContext2D,
+    baseX: number,
+    baseY: number,
+    side: -1 | 1,
+    isFar: boolean
+  ): void {
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    const x1 = baseX + side * 3.4;
+    const y1 = baseY - 8.8;
+    const m1x = baseX + side * 1.7;
+    const m1y = baseY - 4.2;
+    const t1x = baseX + side * 6.2;
+    const t1y = baseY - 5.4;
+    const m2x = baseX + side * 2.5;
+    const m2y = baseY - 6.3;
+    const t2x = baseX + side * 0.2;
+    const t2y = baseY - 9.4;
+
+    const strokeBranches = () => {
+      ctx.beginPath();
+      ctx.moveTo(baseX, baseY);
+      ctx.lineTo(x1, y1);
+      ctx.moveTo(m1x, m1y);
+      ctx.lineTo(t1x, t1y);
+      ctx.moveTo(m2x, m2y);
+      ctx.lineTo(t2x, t2y);
+      ctx.stroke();
+    };
+
+    // 暗面木质体积底
+    ctx.strokeStyle = isFar ? '#4f2c12' : '#5e3518';
+    ctx.lineWidth = isFar ? 2.4 : 2.75;
+    strokeBranches();
+
+    // 受光浅栗木顶棱高光
+    ctx.save();
+    ctx.translate(-0.4, -0.45);
+    ctx.strokeStyle = isFar ? '#8a572c' : '#b57842';
+    ctx.lineWidth = isFar ? 0.95 : 1.15;
+    strokeBranches();
+    ctx.restore();
+    ctx.restore();
+  }
+
+  /** 3. 2.5D 蓬松柔白球面北极熊（凹陷粉嫩圆耳 + 立体凸吻 + 粗棒针彩球毛线帽与红围巾！） */
   private drawPolarBearCompanion(
     ctx: CanvasRenderingContext2D,
     comp: CompanionEntity,
-    _timeSec: number
+    _timeSec: number,
+    keyDir: number,
+    warmStrength: number
   ): void {
     const stride = Math.sin(comp.walkPhase);
     const isBlinking = comp.blinkDuration > 0 || comp.state === 'nap';
@@ -3942,140 +4514,236 @@ export class ChristmasCompanionSystem {
       comp.state === 'climb-ladder'
         ? Math.sin(comp.walkPhase * 1.15) * 0.54
         : stride * 0.28;
+    const knitPat = getKnitWoolPattern(ctx);
+    const kx = keyDir * 3.2;
+
+    const makeFurGrad = (cx: number, cy: number, r: number, isFar = false) => {
+      const g = ctx.createRadialGradient(cx + kx * 0.65, cy - r * 0.36, r * 0.08, cx, cy + r * 0.1, r * 1.12);
+      if (isFar) {
+        g.addColorStop(0.0, '#f4f9ff');
+        g.addColorStop(0.65, '#d5e6f8');
+        g.addColorStop(1.0, '#a8c6e6');
+      } else {
+        g.addColorStop(0.0, '#ffffff');
+        g.addColorStop(0.42, '#fbfdff');
+        g.addColorStop(0.76, '#e2effc');
+        g.addColorStop(1.0, '#bad4f0');
+      }
+      return g;
+    };
 
     const legOff = stride * 2.5;
-    for (const [lx, off] of [
-      [-4.2, legOff],
-      [4.4, -legOff],
-    ] as const) {
-      ctx.fillStyle = '#f4f9ff';
-      ctx.strokeStyle = 'rgba(150, 186, 224, 0.7)';
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.ellipse(lx + off * 0.45, -3.5 + Math.max(0, -off * 0.25), 3.7, 4.2, 0, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-
-    const bodyGrad = ctx.createRadialGradient(-2, -16, 2, 0, -13, 12.5);
-    bodyGrad.addColorStop(0, '#ffffff');
-    bodyGrad.addColorStop(0.7, '#f6faff');
-    bodyGrad.addColorStop(1, '#d3e6fa');
-    ctx.fillStyle = bodyGrad;
-    ctx.strokeStyle = 'rgba(150, 186, 224, 0.7)';
-    ctx.lineWidth = 1.2;
+    // 1. 远侧熊腿 + 远侧熊臂（退后冷蓝阴影）
+    ctx.fillStyle = makeFurGrad(-4.2 + legOff * 0.45, -3.5, 4.4, true);
     ctx.beginPath();
-    ctx.ellipse(0, -13.5, 10.8, 9.6, 0, 0, Math.PI * 2);
+    ctx.ellipse(-4.2 + legOff * 0.45, -3.5 + Math.max(0, -legOff * 0.25), 3.8, 4.3, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.stroke();
 
     ctx.save();
     ctx.translate(-8.8, -15.5);
     ctx.rotate(0.45 + armWave);
-    ctx.fillStyle = '#f6faff';
+    ctx.fillStyle = makeFurGrad(0, 3.2, 5.4, true);
     ctx.beginPath();
-    ctx.ellipse(0, 3.2, 3.0, 5.2, 0.2, 0, Math.PI * 2);
+    ctx.ellipse(0, 3.2, 3.1, 5.4, 0.2, 0, Math.PI * 2);
     ctx.fill();
-    ctx.stroke();
     ctx.restore();
 
+    // 2. 近侧圆润小熊腿
+    ctx.fillStyle = makeFurGrad(4.4 - legOff * 0.45, -3.5, 4.4, false);
+    ctx.beginPath();
+    ctx.ellipse(4.4 - legOff * 0.45, -3.5 + Math.max(0, legOff * 0.25), 3.9, 4.3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 3. 蓬松柔白球面熊身（暖微光受光 + 淡冰蓝暗面 + 极柔和同色轮廓）
+    ctx.fillStyle = makeFurGrad(0, -13.6, 11.8, false);
+    ctx.beginPath();
+    ctx.ellipse(0, -13.6, 11.1, 9.9, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // 柔暖顶光轻抚白毛
+    const furWarm = ctx.createRadialGradient(kx * 1.1, -18.5, 1, kx * 0.6, -15, 11);
+    furWarm.addColorStop(0, `rgba(255, 246, 224, ${(warmStrength * 0.36).toFixed(3)})`);
+    furWarm.addColorStop(1, 'rgba(255, 246, 224, 0)');
+    ctx.fillStyle = furWarm;
+    ctx.beginPath();
+    ctx.ellipse(0, -13.6, 11.0, 9.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(164, 198, 232, 0.52)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    // 4. 近侧小熊掌（带身体接触投影与嫩粉掌心微光）
     ctx.save();
+    ctx.fillStyle = 'rgba(98, 134, 178, 0.22)';
+    ctx.beginPath();
+    ctx.ellipse(8.2, -12.6, 3.2, 5.0, -0.35 - armWave * 0.6, 0, Math.PI * 2);
+    ctx.fill();
     ctx.translate(8.8, -15.2);
     ctx.rotate(-0.45 - armWave);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = makeFurGrad(0, 3.0, 5.4, false);
     ctx.beginPath();
-    ctx.ellipse(0, 3.0, 3.0, 5.2, -0.2, 0, Math.PI * 2);
+    ctx.ellipse(0, 3.0, 3.2, 5.4, -0.2, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = 'rgba(164, 198, 232, 0.52)';
+    ctx.lineWidth = 0.85;
     ctx.stroke();
+    ctx.fillStyle = 'rgba(255, 184, 202, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(0.4, 5.8, 1.35, 1.1, 0, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
 
-    ctx.fillStyle = '#e53935';
-    traceRoundedRect(ctx, -8.5, -21.8, 17.0, 4.2, 2.1);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(3.5, -19.5);
-    ctx.quadraticCurveTo(9.2, -17.5, 8.8, -12.0);
-    ctx.lineTo(5.2, -12.2);
-    ctx.quadraticCurveTo(5.2, -16.5, 1.5, -18.5);
-    ctx.closePath();
-    ctx.fill();
+    // 5. 3D 粗棒针织纹红围巾（压在胸口产生真实投影）
+    this.draw3DPlushScarf(ctx, -20.0, 9.0, 4.1, '#e03131', '#8a1620', '#ff8080', '#fde68a', stride, knitPat);
 
-    for (const ex of [-6.8, 6.8]) {
-      ctx.fillStyle = '#ffffff';
-      ctx.strokeStyle = 'rgba(150, 186, 224, 0.7)';
-      ctx.lineWidth = 1.1;
+    // 6. 粉嫩凹陷立体小圆耳窝
+    for (const [ex, isFar] of [
+      [-6.8, true],
+      [7.0, false],
+    ] as const) {
+      ctx.fillStyle = makeFurGrad(ex, -31.8, 3.7, isFar);
       ctx.beginPath();
-      ctx.arc(ex, -31.8, 3.4, 0, Math.PI * 2);
+      ctx.arc(ex, -31.8, 3.6, 0, Math.PI * 2);
       ctx.fill();
+      ctx.strokeStyle = 'rgba(164, 198, 232, 0.5)';
+      ctx.lineWidth = 0.8;
       ctx.stroke();
-      ctx.fillStyle = '#ffc4d4';
+      const earHole = ctx.createRadialGradient(ex, -31.4, 0.3, ex, -31.8, 2.2);
+      earHole.addColorStop(0, '#f48fa8');
+      earHole.addColorStop(0.65, '#ffbfd0');
+      earHole.addColorStop(1, '#e8a2b4');
+      ctx.fillStyle = earHole;
       ctx.beginPath();
-      ctx.arc(ex, -31.8, 1.7, 0, Math.PI * 2);
+      ctx.arc(ex, -31.7, 1.85, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    const headGrad = ctx.createRadialGradient(-2, -29, 2, 0, -27, 10.5);
-    headGrad.addColorStop(0, '#ffffff');
-    headGrad.addColorStop(0.72, '#f6faff');
-    headGrad.addColorStop(1, '#d3e6fa');
-    ctx.fillStyle = headGrad;
-    ctx.strokeStyle = 'rgba(150, 186, 224, 0.7)';
-    ctx.lineWidth = 1.2;
+    // 7. 3D 球面小白熊圆头
+    ctx.fillStyle = makeFurGrad(0.5, -26.8, 9.8, false);
     ctx.beginPath();
-    ctx.ellipse(0.5, -26.8, 9.2, 8.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(0.5, -26.8, 9.4, 8.4, 0, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = 'rgba(164, 198, 232, 0.52)';
+    ctx.lineWidth = 0.9;
     ctx.stroke();
 
+    // 凸起 3D 小嘴吻 + 嘴下微阴影 + 亮面黑鼻头
+    ctx.fillStyle = 'rgba(126, 162, 204, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(1.5, -23.4, 4.1, 2.7, 0, 0, Math.PI * 2);
+    ctx.fill();
+    const snoutG = ctx.createRadialGradient(1.1, -25.6, 0.5, 1.5, -24.4, 4.2);
+    snoutG.addColorStop(0, '#ffffff');
+    snoutG.addColorStop(0.75, '#f2f8ff');
+    snoutG.addColorStop(1, '#cde0f5');
+    ctx.fillStyle = snoutG;
+    ctx.beginPath();
+    ctx.ellipse(1.5, -24.5, 4.0, 2.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 双高光黑眼 + 柔和腮红
     const eyeOffX = comp.lookX * 0.9 * comp.facing;
     const eyeOffY = comp.lookY * 0.7;
-    this.drawCuteEyes(ctx, -2.0 + eyeOffX, -27.4 + eyeOffY, 4.0 + eyeOffX, -27.4 + eyeOffY, isBlinking, 1.45);
+    this.drawGlossyEyes(ctx, -2.1 + eyeOffX, -27.7 + eyeOffY, 4.1 + eyeOffX, -27.7 + eyeOffY, isBlinking, 1.48, keyDir);
+    this.drawSoftBlush(ctx, -4.6, -25.4, 2.3, 1.35, comp.shyBlushTimer > 0 ? 0.68 : 0.42);
+    this.drawSoftBlush(ctx, 6.2, -25.4, 2.3, 1.35, comp.shyBlushTimer > 0 ? 0.68 : 0.42);
 
-    ctx.fillStyle = `rgba(255, 140, 165, ${comp.shyBlushTimer > 0 ? 0.82 : 0.55})`;
+    const noseG = ctx.createRadialGradient(0.9, -26.2, 0.3, 1.5, -25.4, 2.3);
+    noseG.addColorStop(0, '#5a6882');
+    noseG.addColorStop(0.45, '#222b3b');
+    noseG.addColorStop(1, '#0e131d');
+    ctx.fillStyle = noseG;
     ctx.beginPath();
-    ctx.ellipse(-4.4, -25.2, 2.0, 1.2, 0, 0, Math.PI * 2);
-    ctx.ellipse(6.0, -25.2, 2.0, 1.2, 0, 0, Math.PI * 2);
+    ctx.ellipse(1.5, -25.5, 2.1, 1.45, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+    ctx.beginPath();
+    ctx.ellipse(0.85, -26.0, 0.68, 0.4, -0.2, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = '#2c3648';
-    ctx.beginPath();
-    ctx.ellipse(1.5, -25.4, 2.0, 1.4, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = '#3b475c';
+    ctx.strokeStyle = '#39465c';
     ctx.lineWidth = 1.1;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.arc(0.4, -23.7, 1.3, 0, Math.PI * 0.9);
+    ctx.arc(0.4, -23.7, 1.25, 0.05, Math.PI * 0.92);
     ctx.moveTo(1.5, -24.1);
-    ctx.arc(2.6, -23.7, 1.3, Math.PI * 0.1, Math.PI);
+    ctx.arc(2.6, -23.7, 1.25, Math.PI * 0.08, Math.PI * 0.95);
     ctx.stroke();
+
+    // 8. 3D 粗棒针立体彩球条纹针织帽（含压在额头上的 AO 投影 + 毛线纹理 + 多簇绒球！）
+    ctx.fillStyle = 'rgba(72, 108, 152, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(0.5, -31.8, 8.2, 2.2, 0, 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.save();
     ctx.translate(0.5, -33.2);
-    ctx.fillStyle = '#22a06b';
+    ctx.save();
     ctx.beginPath();
-    ctx.arc(0, 0, 7.6, Math.PI, 0);
+    ctx.arc(0, 0, 7.9, Math.PI, 0);
     ctx.closePath();
+    const hatG = ctx.createRadialGradient(-2.2, -5.2, 0.8, 0, -2, 9.2);
+    hatG.addColorStop(0, '#3bc97f');
+    hatG.addColorStop(0.55, '#1e8e56');
+    hatG.addColorStop(1, '#0f5432');
+    ctx.fillStyle = hatG;
     ctx.fill();
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillRect(-6.8, -3.5, 13.6, 2.3);
-    ctx.fillStyle = '#ffffff';
-    ctx.strokeStyle = 'rgba(150, 186, 224, 0.6)';
-    ctx.lineWidth = 0.9;
-    traceRoundedRect(ctx, -8.2, -1.6, 16.4, 3.2, 1.6);
+    ctx.clip();
+    // 暖金针织条纹
+    const stripeG = ctx.createLinearGradient(-7, -3.8, 7, -1.2);
+    stripeG.addColorStop(0, '#fde68a');
+    stripeG.addColorStop(0.5, '#f59e0b');
+    stripeG.addColorStop(1, '#b45309');
+    ctx.fillStyle = stripeG;
+    ctx.fillRect(-8, -3.9, 16, 2.4);
+    if (knitPat) {
+      ctx.globalAlpha = 0.65;
+      ctx.fillStyle = knitPat;
+      ctx.fillRect(-9, -9, 18, 10);
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+
+    // 蓬松白毛线翻边罗纹
+    const cuffG = ctx.createLinearGradient(0, -2.0, 0, 2.2);
+    cuffG.addColorStop(0, '#ffffff');
+    cuffG.addColorStop(0.6, '#eaf3fc');
+    cuffG.addColorStop(1, '#b9d1ea');
+    ctx.fillStyle = cuffG;
+    traceRoundedRect(ctx, -8.5, -1.8, 17.0, 3.6, 1.8);
     ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(0, -8.8, 3.1, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    ctx.strokeStyle = 'rgba(130, 164, 204, 0.45)';
+    ctx.lineWidth = 0.85;
+    for (let rx = -6.0; rx <= 6.0; rx += 3.0) {
+      ctx.beginPath();
+      ctx.moveTo(rx, -1.4);
+      ctx.lineTo(rx, 1.4);
+      ctx.stroke();
+    }
+
+    // 蓬松多簇大毛线绒球
+    for (let k = 0; k < 5; k++) {
+      const a = (k / 5) * Math.PI * 2;
+      const px = Math.cos(a) * 1.45;
+      const py = -9.1 + Math.sin(a) * 1.35;
+      const pg = ctx.createRadialGradient(px - 0.6, py - 0.8, 0.3, px, py, 2.5);
+      pg.addColorStop(0, '#ffffff');
+      pg.addColorStop(0.7, '#e8f1fb');
+      pg.addColorStop(1, '#b5cde8');
+      ctx.fillStyle = pg;
+      ctx.beginPath();
+      ctx.arc(px, py, 2.35, 0, Math.PI * 2);
+      ctx.fill();
+    }
     ctx.restore();
   }
 
-  /** 5. 绿尖帽红领结圣诞小精灵（支持搭彩灯梯子攀爬肢体动画） */
+  /** 4. 2.5D 丝绒尖帽圣诞小精灵（立体绿丝绒袍 + 金扣皮带 + 卷翘红靴 + 苹果肌大眼！） */
   private drawElfCompanion(
     ctx: CanvasRenderingContext2D,
     comp: CompanionEntity,
-    _timeSec: number
+    _timeSec: number,
+    keyDir: number,
+    _warmStrength: number
   ): void {
     const stride = Math.sin(comp.walkPhase);
     const isClimbing = comp.state === 'climb-ladder';
@@ -4089,162 +4757,306 @@ export class ChristmasCompanionSystem {
           comp.state === 'dance'
         ? Math.sin(comp.walkPhase * 1.5) * 0.68
         : stride * 0.35;
+    const kx = keyDir * 2.8;
 
     const legA = stride * (isClimbing ? 3.8 : 2.8);
     const legB = -legA;
-    for (const [lx, off] of [
-      [-3.2, legA],
-      [3.4, legB],
+
+    // 1. 远侧手臂（退后压暗）
+    this.drawElfArm(ctx, -1, isClimbing, armPhase, true);
+
+    // 2. 双腿与 3D 卷翘红丝绒小尖头靴（远腿先画、近腿后画）
+    for (const [lx, off, isFar] of [
+      [-3.3, legA, true],
+      [3.5, legB, false],
     ] as const) {
-      const footY = -1.8 + (isClimbing ? off * 0.7 : Math.max(0, -off * 0.4));
-      ctx.strokeStyle = '#1d8a52';
-      ctx.lineWidth = 3.2;
+      const footX = lx + (isClimbing ? 0 : off * 0.55);
+      const footY = -1.9 + (isClimbing ? off * 0.7 : Math.max(0, -off * 0.4));
+      ctx.strokeStyle = isFar ? '#14663c' : '#209658';
+      ctx.lineWidth = 3.3;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(lx, -10.5);
-      ctx.lineTo(lx + (isClimbing ? 0 : off * 0.55), footY - 1.2);
+      ctx.lineTo(footX, footY - 1.2);
       ctx.stroke();
-      ctx.strokeStyle = '#ffffff';
+
+      // 糖果条纹袜
+      ctx.strokeStyle = isFar ? '#d4e2f0' : '#ffffff';
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.moveTo(lx - 1.2, -6.4);
-      ctx.lineTo(lx + 1.4, -6.4);
+      ctx.moveTo(lx - 1.1 + (footX - lx) * 0.4, -7.2);
+      ctx.lineTo(lx + 1.3 + (footX - lx) * 0.4, -7.2);
+      ctx.moveTo(lx - 1.1 + (footX - lx) * 0.72, -4.6);
+      ctx.lineTo(lx + 1.3 + (footX - lx) * 0.72, -4.6);
       ctx.stroke();
-      ctx.fillStyle = '#dc2626';
+
+      // 立体卷翘小尖头红靴
+      const bootG = ctx.createRadialGradient(footX + 1.0, footY - 1.4, 0.5, footX + 1.5, footY, 5.2);
+      bootG.addColorStop(0, isFar ? '#e04848' : '#ff6b6b');
+      bootG.addColorStop(0.55, isFar ? '#a61c24' : '#dc2626');
+      bootG.addColorStop(1, '#6b0c14');
+      ctx.fillStyle = bootG;
       ctx.beginPath();
-      ctx.ellipse(lx + 1.5 + (isClimbing ? 0 : off * 0.55), footY, 4.0, 2.2, 0, 0, Math.PI * 2);
+      ctx.ellipse(footX + 1.5, footY, 4.2, 2.3, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.beginPath();
-      ctx.arc(lx + 5.2 + (isClimbing ? 0 : off * 0.55), footY - 1.0, 1.3, 0, Math.PI * 2);
+      ctx.arc(footX + 5.2, footY - 1.1, 1.45, 0, Math.PI * 2);
+      ctx.fill();
+      // 靴尖迷你小金铃
+      ctx.fillStyle = isFar ? '#d99a1c' : '#fde047';
+      ctx.beginPath();
+      ctx.arc(footX + 5.9, footY - 2.0, 1.05, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    ctx.fillStyle = '#1e9e5a';
+    // 3. 3D 绿丝绒立领圣诞袍（柱面体积渐变 + 金色裙摆镶边 + 褶皱暗面）
+    const tunicG = ctx.createLinearGradient(-9.0 + kx * 0.5, -16, 9.0, -14);
+    tunicG.addColorStop(0.0, '#105732');
+    tunicG.addColorStop(0.32, '#22a65f');
+    tunicG.addColorStop(0.62, '#34c477');
+    tunicG.addColorStop(1.0, '#125c36');
+    ctx.fillStyle = tunicG;
     ctx.beginPath();
-    ctx.moveTo(-6.2, -21.5);
-    ctx.lineTo(6.2, -21.5);
-    ctx.lineTo(8.8, -9.8);
-    ctx.lineTo(-8.8, -9.8);
+    ctx.moveTo(-6.4, -21.8);
+    ctx.lineTo(6.4, -21.8);
+    ctx.lineTo(9.2, -9.6);
+    ctx.quadraticCurveTo(0, -8.2, -9.2, -9.6);
     ctx.closePath();
     ctx.fill();
 
-    ctx.fillStyle = '#252a34';
-    ctx.fillRect(-7.4, -14.8, 14.8, 2.8);
-    ctx.fillStyle = '#fbbf24';
-    traceRoundedRect(ctx, -2.2, -15.3, 4.4, 3.8, 0.9);
+    // 袍摆暖金装饰线
+    ctx.strokeStyle = 'rgba(253, 224, 71, 0.72)';
+    ctx.lineWidth = 1.05;
+    ctx.beginPath();
+    ctx.moveTo(-8.8, -10.2);
+    ctx.quadraticCurveTo(0, -9.0, 8.8, -10.2);
+    ctx.stroke();
+
+    // 4. 光泽黑皮腰带 + 3D 倒角金属金腰带扣
+    ctx.fillStyle = 'rgba(8, 22, 16, 0.34)';
+    ctx.fillRect(-7.8, -14.2, 15.6, 3.0);
+    const beltG = ctx.createLinearGradient(0, -15.2, 0, -12.0);
+    beltG.addColorStop(0, '#454e60');
+    beltG.addColorStop(0.5, '#1d222c');
+    beltG.addColorStop(1, '#0d1017');
+    ctx.fillStyle = beltG;
+    ctx.fillRect(-7.7, -15.0, 15.4, 3.0);
+
+    const buckleG = ctx.createLinearGradient(-2.4, -15.6, 2.4, -11.4);
+    buckleG.addColorStop(0, '#fff7c2');
+    buckleG.addColorStop(0.45, '#fbbf24');
+    buckleG.addColorStop(1, '#a16207');
+    ctx.fillStyle = buckleG;
+    traceRoundedRect(ctx, -2.5, -15.5, 5.0, 4.0, 1.0);
+    ctx.fill();
+    ctx.fillStyle = '#1e2430';
+    traceRoundedRect(ctx, -1.2, -14.4, 2.4, 1.8, 0.4);
     ctx.fill();
 
-    ctx.fillStyle = '#ef4444';
+    // 5. 3D 红丝绒花瓣披领（压在绿袍上产生柔影）+ 立体蝴蝶结
+    ctx.fillStyle = 'rgba(10, 34, 20, 0.28)';
     ctx.beginPath();
-    ctx.moveTo(-6.6, -21.6);
-    ctx.lineTo(-3.2, -17.4);
-    ctx.lineTo(0, -20.0);
-    ctx.lineTo(3.2, -17.4);
-    ctx.lineTo(6.6, -21.6);
+    ctx.moveTo(-6.8, -21.0);
+    ctx.lineTo(-3.2, -16.4);
+    ctx.lineTo(0, -19.2);
+    ctx.lineTo(3.2, -16.4);
+    ctx.lineTo(6.8, -21.0);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#ff3b4e';
+
+    const collarG = ctx.createLinearGradient(0, -22, 0, -17);
+    collarG.addColorStop(0, '#ff6464');
+    collarG.addColorStop(0.55, '#dc2626');
+    collarG.addColorStop(1, '#8c141c');
+    ctx.fillStyle = collarG;
+    ctx.beginPath();
+    ctx.moveTo(-6.8, -21.7);
+    ctx.lineTo(-3.2, -17.1);
+    ctx.lineTo(0, -19.8);
+    ctx.lineTo(3.2, -17.1);
+    ctx.lineTo(6.8, -21.7);
+    ctx.closePath();
+    ctx.fill();
+
+    // 立体红领结 + 金珠结心
+    ctx.fillStyle = '#ef3444';
     ctx.beginPath();
     ctx.moveTo(0, -21.2);
-    ctx.lineTo(-4.4, -23.0);
-    ctx.lineTo(-4.4, -19.2);
+    ctx.lineTo(-4.5, -23.1);
+    ctx.lineTo(-4.5, -19.2);
     ctx.closePath();
     ctx.moveTo(0, -21.2);
-    ctx.lineTo(4.4, -23.0);
-    ctx.lineTo(4.4, -19.2);
+    ctx.lineTo(4.5, -23.1);
+    ctx.lineTo(4.5, -19.2);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#fbbf24';
+    const knotG = ctx.createRadialGradient(-0.4, -21.6, 0.2, 0, -21.2, 1.6);
+    knotG.addColorStop(0, '#fff7c2');
+    knotG.addColorStop(0.6, '#fbbf24');
+    knotG.addColorStop(1, '#a16207');
+    ctx.fillStyle = knotG;
     ctx.beginPath();
-    ctx.arc(0, -21.2, 1.35, 0, Math.PI * 2);
+    ctx.arc(0, -21.2, 1.45, 0, Math.PI * 2);
     ctx.fill();
 
+    // 6. 近侧立体手臂
+    this.drawElfArm(ctx, 1, isClimbing, armPhase, false);
+
+    // 7. 立体尖耳朵（带耳廓暗影）
     for (const side of [-1, 1] as const) {
-      ctx.save();
-      ctx.translate(side * 6.5, -19.5);
-      const rot = isClimbing
-        ? side === 1
-          ? -1.45 + armPhase * 0.45
-          : 1.45 - armPhase * 0.45
-        : side * (-0.35 + armPhase);
-      ctx.rotate(rot);
-      ctx.strokeStyle = '#1e9e5a';
-      ctx.lineWidth = 3.2;
-      ctx.lineCap = 'round';
+      const earG = ctx.createLinearGradient(side * 6.5, -29.5, side * 11.8, -25.5);
+      earG.addColorStop(0, side === -1 ? '#e8b38c' : '#ffe3c9');
+      earG.addColorStop(1, side === -1 ? '#cc8e68' : '#f2b890');
+      ctx.fillStyle = earG;
       ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(side * 6.0, 4.5);
-      ctx.stroke();
-      ctx.fillStyle = '#ffe0c4';
-      ctx.beginPath();
-      ctx.arc(side * 6.5, 4.8, 2.2, 0, Math.PI * 2);
+      ctx.moveTo(side * 6.8, -28.2);
+      ctx.lineTo(side * 12.0, -30.0);
+      ctx.lineTo(side * 6.6, -25.2);
+      ctx.closePath();
       ctx.fill();
-      ctx.restore();
     }
 
-    ctx.fillStyle = '#ffd6b4';
+    // 8. 红润立体苹果肌球面圆脸（带下巴微投影与柔润肤色体积渐变）
+    const faceG = ctx.createRadialGradient(kx * 0.5 - 1.2, -29.8, 1.2, 0, -27.4, 8.8);
+    faceG.addColorStop(0.0, '#fff0e0');
+    faceG.addColorStop(0.58, '#fed9bc');
+    faceG.addColorStop(1.0, '#e3a580');
+    ctx.fillStyle = faceG;
     ctx.beginPath();
-    ctx.moveTo(-6.8, -28.0);
-    ctx.lineTo(-11.6, -29.8);
-    ctx.lineTo(-6.6, -25.4);
-    ctx.closePath();
-    ctx.moveTo(6.8, -28.0);
-    ctx.lineTo(11.6, -29.8);
-    ctx.lineTo(6.6, -25.4);
-    ctx.closePath();
+    ctx.ellipse(0, -27.7, 7.8, 7.2, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = '#ffe2c7';
+    // 柔软栗色刘海发卷
+    const hairG = ctx.createRadialGradient(-1, -33.5, 1, 0, -30.5, 8.2);
+    hairG.addColorStop(0, '#a66838');
+    hairG.addColorStop(0.65, '#784420');
+    hairG.addColorStop(1, '#4c2810');
+    ctx.fillStyle = hairG;
     ctx.beginPath();
-    ctx.ellipse(0, -27.6, 7.6, 7.0, 0, 0, Math.PI * 2);
+    ctx.arc(0, -30.5, 7.6, Math.PI * 1.04, Math.PI * 1.96);
     ctx.fill();
 
-    ctx.fillStyle = '#7c4a24';
-    ctx.beginPath();
-    ctx.arc(0, -30.5, 7.4, Math.PI * 1.05, Math.PI * 1.95);
-    ctx.fill();
-
+    // 双高光大眼睛 + 苹果肌柔腮红 + 灵动微笑
     const eyeOffX = comp.lookX * 0.85 * comp.facing;
     const eyeOffY = comp.lookY * 0.65;
-    this.drawCuteEyes(ctx, -2.2 + eyeOffX, -28.0 + eyeOffY, 3.2 + eyeOffX, -28.0 + eyeOffY, isBlinking, 1.4);
-
-    ctx.fillStyle = `rgba(255, 130, 146, ${comp.shyBlushTimer > 0 ? 0.82 : 0.55})`;
-    ctx.beginPath();
-    ctx.ellipse(-4.4, -26.0, 1.7, 1.1, 0, 0, Math.PI * 2);
-    ctx.ellipse(5.2, -26.0, 1.7, 1.1, 0, 0, Math.PI * 2);
-    ctx.fill();
+    this.drawGlossyEyes(ctx, -2.3 + eyeOffX, -28.0 + eyeOffY, 3.3 + eyeOffX, -28.0 + eyeOffY, isBlinking, 1.5, keyDir);
+    this.drawSoftBlush(ctx, -4.5, -25.9, 2.2, 1.35, comp.shyBlushTimer > 0 ? 0.72 : 0.45);
+    this.drawSoftBlush(ctx, 5.2, -25.9, 2.2, 1.35, comp.shyBlushTimer > 0 ? 0.72 : 0.45);
 
     ctx.strokeStyle = '#9c4c38';
     ctx.lineWidth = 1.25;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.arc(0.5, -25.6, 2.4, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.arc(0.5, -25.7, 2.4, 0.14 * Math.PI, 0.86 * Math.PI);
     ctx.stroke();
+
+    // 9. 3D 绿丝绒圣诞尖帽（额头帽檐投影 + 丝绒圆锥渐变 + 多簇蓬松毛绒白边 + 金属金铃帽尖！）
+    ctx.fillStyle = 'rgba(72, 36, 22, 0.28)';
+    ctx.beginPath();
+    ctx.ellipse(0, -32.0, 8.4, 2.1, 0, 0, Math.PI * 2);
+    ctx.fill();
 
     ctx.save();
     ctx.translate(0, -33.2);
     const tipBob = Math.sin(comp.walkPhase) * 1.5;
-    ctx.fillStyle = '#1a9454';
+    const hatG = ctx.createLinearGradient(-8, -12, 8, 1);
+    hatG.addColorStop(0.0, '#105430');
+    hatG.addColorStop(0.45, '#22a65f');
+    hatG.addColorStop(0.8, '#34c477');
+    hatG.addColorStop(1.0, '#115c34');
+    ctx.fillStyle = hatG;
     ctx.beginPath();
-    ctx.moveTo(-8.4, 0.8);
-    ctx.quadraticCurveTo(-2, -13.5, -8.5 + tipBob, -12.5);
-    ctx.quadraticCurveTo(4.5, -13.5, 8.4, 0.8);
+    ctx.moveTo(-8.6, 0.8);
+    ctx.quadraticCurveTo(-2, -13.8, -8.8 + tipBob, -12.8);
+    ctx.quadraticCurveTo(4.8, -13.8, 8.6, 0.8);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#ef4444';
-    traceRoundedRect(ctx, -8.8, -1.6, 17.6, 3.4, 1.7);
+
+    // 立体毛绒红白拼接帽檐（白绒簇 + 红缎带滚边）
+    const trimG = ctx.createLinearGradient(0, -2.4, 0, 1.8);
+    trimG.addColorStop(0, '#ff6868');
+    trimG.addColorStop(0.55, '#dc2626');
+    trimG.addColorStop(1, '#8c141c');
+    ctx.fillStyle = trimG;
+    traceRoundedRect(ctx, -8.8, -2.2, 17.6, 2.4, 1.2);
     ctx.fill();
-    ctx.fillStyle = '#fde047';
+
+    for (let i = 0; i < 6; i++) {
+      const px = -7.8 + (i / 5) * 15.6;
+      const pg = ctx.createRadialGradient(px - 0.5, -0.4, 0.3, px, 0.4, 2.4);
+      pg.addColorStop(0, '#ffffff');
+      pg.addColorStop(0.7, '#eaf3fc');
+      pg.addColorStop(1, '#b9d1ea');
+      ctx.fillStyle = pg;
+      ctx.beginPath();
+      ctx.arc(px, 0.5, 2.15, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 金属 3D 金铃铛帽尖
+    const bx = -9.0 + tipBob;
+    const by = -12.6;
+    const tipBellG = ctx.createRadialGradient(bx - 0.9, by - 1.0, 0.3, bx, by, 3.1);
+    tipBellG.addColorStop(0, '#fffce6');
+    tipBellG.addColorStop(0.35, '#ffd859');
+    tipBellG.addColorStop(0.8, '#d9911e');
+    tipBellG.addColorStop(1, '#854d0c');
+    ctx.fillStyle = tipBellG;
     ctx.beginPath();
-    ctx.arc(-8.8 + tipBob, -12.4, 2.7, 0, Math.PI * 2);
+    ctx.arc(bx, by, 2.9, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#fffef2';
+    ctx.beginPath();
+    ctx.arc(bx - 0.9, by - 1.0, 0.85, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
   }
 
-  /** 6. 糖霜笑脸彩扣姜饼人 */
+  private drawElfArm(
+    ctx: CanvasRenderingContext2D,
+    side: -1 | 1,
+    isClimbing: boolean,
+    armPhase: number,
+    isFar: boolean
+  ): void {
+    ctx.save();
+    ctx.translate(side * 6.5, -19.5);
+    const rot = isClimbing
+      ? side === 1
+        ? -1.45 + armPhase * 0.45
+        : 1.45 - armPhase * 0.45
+      : side * (-0.35 + armPhase);
+    ctx.rotate(rot);
+    ctx.strokeStyle = isFar ? '#126438' : '#22a65f';
+    ctx.lineWidth = 3.4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(side * 6.0, 4.5);
+    ctx.stroke();
+    // 小白绒袖口
+    ctx.fillStyle = isFar ? '#d4e2f2' : '#ffffff';
+    ctx.beginPath();
+    ctx.arc(side * 5.0, 3.8, 2.0, 0, Math.PI * 2);
+    ctx.fill();
+    // 立体圆润小手
+    const handG = ctx.createRadialGradient(side * 6.2, 4.2, 0.3, side * 6.6, 4.8, 2.4);
+    handG.addColorStop(0, isFar ? '#f5caa8' : '#fff0e0');
+    handG.addColorStop(1, isFar ? '#c48660' : '#df9f78');
+    ctx.fillStyle = handG;
+    ctx.beginPath();
+    ctx.arc(side * 6.6, 4.8, 2.25, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /** 5. 2.5D 烘焙厚饼干糖霜浮雕姜饼人（真实焦糖厚烤边 + 3D 挤花糖霜 + 晶莹水果硬糖纽扣！） */
   private drawGingerbreadCompanion(
     ctx: CanvasRenderingContext2D,
     comp: CompanionEntity,
-    _timeSec: number
+    _timeSec: number,
+    keyDir: number,
+    _warmStrength: number
   ): void {
     const stride = Math.sin(comp.walkPhase);
     const isBlinking = comp.blinkDuration > 0 || comp.state === 'nap';
@@ -4257,165 +5069,388 @@ export class ChristmasCompanionSystem {
       comp.state === 'climb-ladder'
         ? Math.sin(comp.walkPhase * 1.3) * 0.56
         : stride * 0.25;
+    const kx = keyDir * 2.5;
 
-    const cookieGrad = ctx.createRadialGradient(-2, -20, 2, 0, -16, 18);
-    cookieGrad.addColorStop(0, '#d98f4a');
-    cookieGrad.addColorStop(0.7, '#be7030');
-    cookieGrad.addColorStop(1, '#99531d');
+    const makeCookieGrad = (cx: number, cy: number, r: number, isFar = false) => {
+      const g = ctx.createRadialGradient(cx + kx * 0.5 - r * 0.2, cy - r * 0.32, r * 0.1, cx, cy, r * 1.15);
+      if (isFar) {
+        g.addColorStop(0.0, '#c47b3b');
+        g.addColorStop(0.68, '#9b531d');
+        g.addColorStop(1.0, '#6e350d');
+      } else {
+        g.addColorStop(0.0, '#e8a25b');
+        g.addColorStop(0.48, '#cb7c38');
+        g.addColorStop(0.84, '#9e531d');
+        g.addColorStop(1.0, '#72370f');
+      }
+      return g;
+    };
 
-    ctx.strokeStyle = '#753c13';
-    ctx.lineWidth = 1.25;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-
-    const legA = stride * 2.5;
-    for (const [lx, off] of [
-      [-4.2, legA],
-      [4.2, -legA],
-    ] as const) {
-      ctx.fillStyle = cookieGrad;
-      ctx.beginPath();
-      ctx.ellipse(lx + off * 0.45, -5.2 + Math.max(0, -off * 0.3), 3.6, 5.2, off * 0.04, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.7;
-      ctx.beginPath();
-      ctx.moveTo(lx - 2.6 + off * 0.45, -3.8);
-      ctx.quadraticCurveTo(lx + off * 0.45, -2.2, lx + 2.6 + off * 0.45, -3.8);
-      ctx.stroke();
-      ctx.strokeStyle = '#753c13';
-      ctx.lineWidth = 1.25;
-    }
-
-    ctx.fillStyle = cookieGrad;
-    ctx.beginPath();
-    ctx.ellipse(0, -15.0, 9.2, 8.8, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    for (const side of [-1, 1] as const) {
+    /** 绘制带 3D 底部暗影与顶部高光脊的挤花白糖霜浮雕 */
+    const drawPipedIcing = (tracePath: () => void, width: number) => {
       ctx.save();
-      ctx.translate(side * 8.2, -17.8);
-      ctx.rotate(side * (-0.35 + armWave));
-      ctx.fillStyle = cookieGrad;
-      ctx.beginPath();
-      ctx.ellipse(side * 3.2, 1.2, 5.0, 3.1, side * 0.2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(side * 4.2, -1.2);
-      ctx.quadraticCurveTo(side * 5.6, 1.2, side * 4.2, 3.6);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      // 1. 糖霜下边缘落在饼干上的柔和暗影
+      ctx.save();
+      ctx.translate(0.35, 0.95);
+      ctx.strokeStyle = 'rgba(72, 32, 8, 0.42)';
+      ctx.lineWidth = width + 0.3;
+      tracePath();
       ctx.stroke();
       ctx.restore();
+      // 2. 饱满奶油白挤花主体
+      ctx.strokeStyle = '#f5f2eb';
+      ctx.lineWidth = width;
+      tracePath();
+      ctx.stroke();
+      // 3. 顶部纯白糖霜反光脊
+      ctx.save();
+      ctx.translate(-0.2, -0.35);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = Math.max(0.75, width * 0.42);
+      tracePath();
+      ctx.stroke();
+      ctx.restore();
+      ctx.restore();
+    };
+
+    const bevelOx = -keyDir * 1.65;
+    const bevelOy = 1.55;
+
+    // 1. 烘焙厚饼干双腿（每条腿都有 3D 焦糖烤边厚度层 + 3D 挤花糖霜脚环）
+    const legA = stride * 2.5;
+    for (const [lx, off, isFar] of [
+      [-4.2, legA, true],
+      [4.2, -legA, false],
+    ] as const) {
+      const fx = lx + off * 0.45;
+      const fy = -5.2 + Math.max(0, -off * 0.3);
+      // 饼干厚度焦糖斜边
+      ctx.fillStyle = '#68300c';
+      ctx.beginPath();
+      ctx.ellipse(fx + bevelOx, fy + bevelOy, 3.7, 5.2, off * 0.04, 0, Math.PI * 2);
+      ctx.fill();
+      // 饼干正面
+      ctx.fillStyle = makeCookieGrad(fx, fy, 5.2, isFar);
+      ctx.beginPath();
+      ctx.ellipse(fx, fy, 3.65, 5.2, off * 0.04, 0, Math.PI * 2);
+      ctx.fill();
+      drawPipedIcing(() => {
+        ctx.beginPath();
+        ctx.moveTo(fx - 2.6, fy + 1.3);
+        ctx.quadraticCurveTo(fx, fy + 2.9, fx + 2.6, fy + 1.3);
+      }, 1.75);
     }
 
-    const buttons: Array<{ y: number; color: string }> = [
-      { y: -17.2, color: '#ef4444' },
-      { y: -12.4, color: '#22c55e' },
+    // 2. 远侧饼干手臂（先画，带厚度边）
+    ctx.save();
+    ctx.translate(-8.2, -17.8);
+    ctx.rotate(-(-0.35 + armWave));
+    ctx.fillStyle = '#68300c';
+    ctx.beginPath();
+    ctx.ellipse(-3.2 + bevelOx * 0.7, 1.2 + bevelOy * 0.7, 5.1, 3.2, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = makeCookieGrad(-3.2, 1.2, 5.0, true);
+    ctx.beginPath();
+    ctx.ellipse(-3.2, 1.2, 5.0, 3.1, -0.2, 0, Math.PI * 2);
+    ctx.fill();
+    drawPipedIcing(() => {
+      ctx.beginPath();
+      ctx.moveTo(-4.2, -1.2);
+      ctx.quadraticCurveTo(-5.6, 1.2, -4.2, 3.6);
+    }, 1.6);
+    ctx.restore();
+
+    // 3. 烘焙厚饼干躯干（3D 焦糖烤厚边 + 暖棕焦边饼体 + 细腻烘烤微斑）
+    ctx.fillStyle = '#6a310d';
+    ctx.beginPath();
+    ctx.ellipse(bevelOx, -15.0 + bevelOy, 9.4, 8.9, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = makeCookieGrad(0, -15.0, 9.5, false);
+    ctx.beginPath();
+    ctx.ellipse(0, -15.0, 9.3, 8.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(110, 50, 14, 0.55)';
+    ctx.lineWidth = 0.9;
+    ctx.stroke();
+
+    // 4. 近侧饼干手臂（带躯干接触影 + 3D 厚度 + 挤花糖霜袖边）
+    ctx.save();
+    ctx.translate(8.2, -17.8);
+    ctx.rotate(-0.35 + armWave);
+    ctx.fillStyle = '#68300c';
+    ctx.beginPath();
+    ctx.ellipse(3.2 + bevelOx * 0.7, 1.2 + bevelOy * 0.7, 5.1, 3.2, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = makeCookieGrad(3.2, 1.2, 5.0, false);
+    ctx.beginPath();
+    ctx.ellipse(3.2, 1.2, 5.0, 3.1, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    drawPipedIcing(() => {
+      ctx.beginPath();
+      ctx.moveTo(4.2, -1.2);
+      ctx.quadraticCurveTo(5.6, 1.2, 4.2, 3.6);
+    }, 1.65);
+    ctx.restore();
+
+    // 5. 晶莹亮面水果硬糖纽扣（投影 + 宝石径向渐变 + 内部透光弧 + 玻璃高光点！）
+    const buttons: Array<{ y: number; hi: string; mid: string; dark: string; caustic: string }> = [
+      { y: -17.1, hi: '#ff9ea6', mid: '#ef2838', dark: '#850a18', caustic: 'rgba(255, 196, 180, 0.55)' },
+      { y: -12.2, hi: '#9ef5c0', mid: '#1cb85c', dark: '#0b5c2d', caustic: 'rgba(190, 255, 214, 0.55)' },
     ];
     for (const btn of buttons) {
-      ctx.fillStyle = btn.color;
+      ctx.fillStyle = 'rgba(66, 28, 6, 0.42)';
       ctx.beginPath();
-      ctx.arc(0.8, btn.y, 2.25, 0, Math.PI * 2);
+      ctx.arc(1.1, btn.y + 0.85, 2.45, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      const bg = ctx.createRadialGradient(0.1, btn.y - 0.9, 0.3, 0.8, btn.y, 2.55);
+      bg.addColorStop(0, btn.hi);
+      bg.addColorStop(0.45, btn.mid);
+      bg.addColorStop(1, btn.dark);
+      ctx.fillStyle = bg;
       ctx.beginPath();
-      ctx.arc(0.1, btn.y - 0.8, 0.75, 0, Math.PI * 2);
+      ctx.arc(0.8, btn.y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = btn.caustic;
+      ctx.beginPath();
+      ctx.arc(1.2, btn.y + 0.9, 1.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.ellipse(0.0, btn.y - 0.9, 0.82, 0.52, -0.4, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    ctx.fillStyle = '#ef4444';
+    // 6. 3D 立体红丝带蝴蝶结（含胸口投影 + 缎面渐变 + 翡翠结心）
+    ctx.fillStyle = 'rgba(66, 28, 6, 0.36)';
+    ctx.beginPath();
+    ctx.ellipse(0.7, -20.8, 4.4, 1.8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    const bowG = ctx.createLinearGradient(-3.5, -23.5, 4.5, -19.8);
+    bowG.addColorStop(0, '#ff6b72');
+    bowG.addColorStop(0.5, '#dc2626');
+    bowG.addColorStop(1, '#85101c');
+    ctx.fillStyle = bowG;
     ctx.beginPath();
     ctx.moveTo(0.6, -21.6);
-    ctx.lineTo(-3.4, -23.3);
-    ctx.lineTo(-3.4, -19.9);
+    ctx.lineTo(-3.6, -23.5);
+    ctx.lineTo(-3.6, -19.8);
     ctx.closePath();
     ctx.moveTo(0.6, -21.6);
-    ctx.lineTo(4.6, -23.3);
-    ctx.lineTo(4.6, -19.9);
+    ctx.lineTo(4.8, -23.5);
+    ctx.lineTo(4.8, -19.8);
     ctx.closePath();
     ctx.fill();
-    ctx.fillStyle = '#22c55e';
+    const bowKnotG = ctx.createRadialGradient(0.2, -22.0, 0.2, 0.6, -21.6, 1.5);
+    bowKnotG.addColorStop(0, '#86efac');
+    bowKnotG.addColorStop(0.55, '#16a34a');
+    bowKnotG.addColorStop(1, '#0d572a');
+    ctx.fillStyle = bowKnotG;
     ctx.beginPath();
-    ctx.arc(0.6, -21.6, 1.25, 0, Math.PI * 2);
+    ctx.arc(0.6, -21.6, 1.35, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = cookieGrad;
-    ctx.strokeStyle = '#753c13';
-    ctx.lineWidth = 1.25;
+    // 7. 烘焙厚饼干圆头（3D 焦糖烤厚边 + 暖棕受光饼面）
+    ctx.fillStyle = '#6a310d';
     ctx.beginPath();
-    ctx.arc(0.3, -28.2, 8.6, 0, Math.PI * 2);
+    ctx.arc(0.3 + bevelOx, -28.2 + bevelOy, 8.75, 0, Math.PI * 2);
     ctx.fill();
-    ctx.stroke();
 
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2.2;
-    ctx.lineCap = 'round';
+    ctx.fillStyle = makeCookieGrad(0.3, -28.2, 8.8, false);
     ctx.beginPath();
-    ctx.moveTo(-6.2, -32.6);
-    ctx.quadraticCurveTo(-3.2, -36.0, 0.2, -33.2);
-    ctx.quadraticCurveTo(3.4, -36.2, 6.4, -32.6);
+    ctx.arc(0.3, -28.2, 8.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(110, 50, 14, 0.55)';
+    ctx.lineWidth = 0.9;
     ctx.stroke();
 
+    // 3D 挤花糖霜波浪头饰
+    drawPipedIcing(() => {
+      ctx.beginPath();
+      ctx.moveTo(-6.2, -32.6);
+      ctx.quadraticCurveTo(-3.2, -36.0, 0.2, -33.2);
+      ctx.quadraticCurveTo(3.4, -36.2, 6.4, -32.6);
+    }, 2.35);
+
+    // 巧克力豆双高光大眼 + 柔光腮红 + 3D 挤花微笑嘴
     const eyeOffX = comp.lookX * 0.85 * comp.facing;
     const eyeOffY = comp.lookY * 0.65;
-    this.drawCuteEyes(ctx, -2.0 + eyeOffX, -29.0 + eyeOffY, 3.6 + eyeOffX, -29.0 + eyeOffY, isBlinking, 1.5);
+    this.drawGlossyEyes(ctx, -2.0 + eyeOffX, -29.0 + eyeOffY, 3.6 + eyeOffX, -29.0 + eyeOffY, isBlinking, 1.55, keyDir);
+    this.drawSoftBlush(ctx, -4.3, -26.8, 2.3, 1.35, comp.shyBlushTimer > 0 ? 0.72 : 0.48);
+    this.drawSoftBlush(ctx, 5.6, -26.8, 2.3, 1.35, comp.shyBlushTimer > 0 ? 0.72 : 0.48);
 
-    ctx.fillStyle = `rgba(255, 138, 152, ${comp.shyBlushTimer > 0 ? 0.85 : 0.65})`;
-    ctx.beginPath();
-    ctx.ellipse(-4.2, -26.8, 1.9, 1.2, 0, 0, Math.PI * 2);
-    ctx.ellipse(5.5, -26.8, 1.9, 1.2, 0, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.85;
-    ctx.beginPath();
-    ctx.arc(0.8, -26.8, 3.3, 0.14 * Math.PI, 0.86 * Math.PI);
-    ctx.stroke();
+    drawPipedIcing(() => {
+      ctx.beginPath();
+      ctx.arc(0.8, -26.8, 3.3, 0.14 * Math.PI, 0.86 * Math.PI);
+    }, 1.85);
   }
 
-  private drawCuteEyes(
+  /** 3D 立体织纹围巾（柱面受光渐变 + 胸口 AO 投影 + 毛线编织肌理 + 随风飘尾） */
+  private draw3DPlushScarf(
+    ctx: CanvasRenderingContext2D,
+    y: number,
+    halfW: number,
+    height: number,
+    mainColor: string,
+    darkColor: string,
+    hiColor: string,
+    stripeColor: string,
+    stride: number,
+    knitPat: CanvasPattern | null
+  ): void {
+    ctx.save();
+    // 围巾压在胸口的 AO 投影
+    ctx.fillStyle = 'rgba(18, 28, 52, 0.28)';
+    traceRoundedRect(ctx, -halfW * 0.96, y - height * 0.15, halfW * 1.92, height * 1.15, height * 0.5);
+    ctx.fill();
+
+    // 飘动围巾尾（先绘制尾投影，再绘立体条纹尾）
+    ctx.fillStyle = 'rgba(18, 28, 52, 0.24)';
+    ctx.beginPath();
+    ctx.moveTo(3.2, y + 1.2);
+    ctx.quadraticCurveTo(9.4 + stride * 1.4, y + 3.2, 9.2 + stride * 1.8, y + 9.2);
+    ctx.lineTo(5.6 + stride * 1.4, y + 9.0);
+    ctx.quadraticCurveTo(5.5, y + 4.4, 1.6, y + 2.2);
+    ctx.closePath();
+    ctx.fill();
+
+    const tailG = ctx.createLinearGradient(2, y, 10, y + 9);
+    tailG.addColorStop(0, hiColor);
+    tailG.addColorStop(0.5, mainColor);
+    tailG.addColorStop(1, darkColor);
+    ctx.fillStyle = tailG;
+    ctx.beginPath();
+    ctx.moveTo(2.8, y + 0.5);
+    ctx.quadraticCurveTo(9.0 + stride * 1.4, y + 2.5, 8.8 + stride * 1.8, y + 8.6);
+    ctx.lineTo(5.2 + stride * 1.4, y + 8.4);
+    ctx.quadraticCurveTo(5.2, y + 3.8, 1.4, y + 1.6);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = stripeColor;
+    ctx.lineWidth = 1.15;
+    ctx.beginPath();
+    ctx.moveTo(5.8 + stride * 1.4, y + 6.4);
+    ctx.lineTo(8.5 + stride * 1.7, y + 6.7);
+    ctx.stroke();
+
+    // 围巾主颈圈（带圆润立体渐变与毛线编织纹理）
+    ctx.save();
+    traceRoundedRect(ctx, -halfW, y - height * 0.5, halfW * 2, height, height * 0.48);
+    const wrapG = ctx.createLinearGradient(0, y - height * 0.55, 0, y + height * 0.6);
+    wrapG.addColorStop(0, hiColor);
+    wrapG.addColorStop(0.45, mainColor);
+    wrapG.addColorStop(1, darkColor);
+    ctx.fillStyle = wrapG;
+    ctx.fill();
+    ctx.clip();
+    if (knitPat) {
+      ctx.globalAlpha = 0.55;
+      ctx.fillStyle = knitPat;
+      ctx.fillRect(-halfW - 1, y - height, halfW * 2 + 2, height * 2);
+      ctx.globalAlpha = 1;
+    }
+    ctx.fillStyle = stripeColor;
+    ctx.globalAlpha = 0.72;
+    ctx.fillRect(-halfW, y + height * 0.14, halfW * 2, 0.95);
+    ctx.restore();
+    ctx.restore();
+  }
+
+  /** 柔光径向渐变腮红（告别生硬粉色色块） */
+  private drawSoftBlush(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    rx: number,
+    ry: number,
+    alpha: number
+  ): void {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(1, ry / Math.max(0.5, rx));
+    const g = ctx.createRadialGradient(0, 0, 0.2, 0, 0, rx);
+    g.addColorStop(0, `rgba(255, 118, 144, ${alpha.toFixed(3)})`);
+    g.addColorStop(0.58, `rgba(255, 134, 158, ${(alpha * 0.45).toFixed(3)})`);
+    g.addColorStop(1, 'rgba(255, 134, 158, 0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(0, 0, rx, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  /** 双高光灵动黑宝石眼（主暖白高光点 + 对角冷冰蓝微反光点 + 微眼窝阴影） */
+  private drawGlossyEyes(
     ctx: CanvasRenderingContext2D,
     x1: number,
     y1: number,
     x2: number,
     y2: number,
     blinking: boolean,
-    radius: number
+    radius: number,
+    keyDir: number
   ): void {
     if (blinking) {
-      ctx.strokeStyle = '#1e2433';
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = '#1b2233';
+      ctx.lineWidth = 1.45;
       ctx.lineCap = 'round';
       ctx.beginPath();
       ctx.moveTo(x1 - radius, y1);
-      ctx.quadraticCurveTo(x1, y1 + 1.1, x1 + radius, y1);
+      ctx.quadraticCurveTo(x1, y1 + 1.25, x1 + radius, y1);
       ctx.moveTo(x2 - radius, y2);
-      ctx.quadraticCurveTo(x2, y2 + 1.1, x2 + radius, y2);
+      ctx.quadraticCurveTo(x2, y2 + 1.25, x2 + radius, y2);
       ctx.stroke();
       return;
     }
 
-    ctx.fillStyle = '#1e2433';
-    ctx.beginPath();
-    ctx.arc(x1, y1, radius, 0, Math.PI * 2);
-    ctx.arc(x2, y2, radius, 0, Math.PI * 2);
-    ctx.fill();
+    const hiSign = keyDir >= 0 ? 1 : -1;
+    for (const [ex, ey] of [
+      [x1, y1],
+      [x2, y2],
+    ] as const) {
+      // 极微眼窝软影
+      ctx.fillStyle = 'rgba(32, 42, 68, 0.18)';
+      ctx.beginPath();
+      ctx.arc(ex, ey + radius * 0.22, radius * 1.12, 0, Math.PI * 2);
+      ctx.fill();
 
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.arc(x1 - radius * 0.3, y1 - radius * 0.35, radius * 0.38, 0, Math.PI * 2);
-    ctx.arc(x2 - radius * 0.3, y2 - radius * 0.35, radius * 0.38, 0, Math.PI * 2);
-    ctx.fill();
+      // 深宝石瞳球渐变
+      const eyeG = ctx.createRadialGradient(
+        ex - radius * 0.25,
+        ey - radius * 0.3,
+        radius * 0.1,
+        ex,
+        ey,
+        radius * 1.08
+      );
+      eyeG.addColorStop(0.0, '#364564');
+      eyeG.addColorStop(0.42, '#161c2c');
+      eyeG.addColorStop(1.0, '#090c14');
+      ctx.fillStyle = eyeG;
+      ctx.beginPath();
+      ctx.arc(ex, ey, radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 主暖白高光点
+      ctx.fillStyle = '#fffef8';
+      ctx.beginPath();
+      ctx.arc(ex + hiSign * radius * 0.28, ey - radius * 0.34, radius * 0.39, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 次冷冰蓝对角反光微点
+      ctx.fillStyle = 'rgba(186, 226, 255, 0.72)';
+      ctx.beginPath();
+      ctx.arc(ex - hiSign * radius * 0.28, ey + radius * 0.34, radius * 0.19, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
-  // ==================== 道具、梯子、雪球、气泡与粒子绘制 ====================
+  // ==================== 2.5D 立体道具、3D 彩灯木梯与纯白立体雪球绘制 ====================
 
-  /** 与 SnowHeightmap / SnowPhysicsSystem 100% 统一的纯白奶油雪球着色 */
+  /** 与 SnowHeightmap / SnowmanSystem 100% 统一的 2.5D 纯白奶油立体雪球着色 */
   private drawShadedSnowball(
     ctx: CanvasRenderingContext2D,
     x: number,
@@ -4424,31 +5459,44 @@ export class ChristmasCompanionSystem {
     rollAngle = 0
   ): void {
     const r = Math.max(2, radius);
-    const grad = ctx.createRadialGradient(x - r * 0.34, y - r * 0.36, r * 0.08, x, y, r * 1.05);
+    const lighting = getSharedSceneLighting();
+    const lx = clamp(lighting.keyLightDirX, -0.6, 0.6) * r * 0.36;
+    const grad = ctx.createRadialGradient(x + lx - r * 0.18, y - r * 0.38, r * 0.06, x, y + r * 0.08, r * 1.12);
     grad.addColorStop(0.0, '#ffffff');
-    grad.addColorStop(0.55, '#f6faff');
-    grad.addColorStop(0.84, '#d3e6fa');
-    grad.addColorStop(1.0, '#b7d3f2');
+    grad.addColorStop(0.45, '#fbfdff');
+    grad.addColorStop(0.74, '#e2effc');
+    grad.addColorStop(0.92, '#c0daf4');
+    grad.addColorStop(1.0, '#b2cef0');
 
     ctx.save();
     ctx.fillStyle = grad;
-    ctx.strokeStyle = 'rgba(150, 186, 224, 0.58)';
-    ctx.lineWidth = 1.0;
+    ctx.strokeStyle = 'rgba(150, 186, 224, 0.52)';
+    ctx.lineWidth = 0.95;
     ctx.beginPath();
     ctx.arc(x, y, r, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
 
-    // 左上纯白微光晶点
-    if (r >= 5) {
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    // 柔暖受光微晕 + 纯白晶点高光
+    if (r >= 4.5) {
+      const topHi = ctx.createRadialGradient(
+        x + lx * 0.85,
+        y - r * 0.34,
+        0.3,
+        x + lx * 0.65,
+        y - r * 0.28,
+        r * 0.62
+      );
+      topHi.addColorStop(0, 'rgba(255, 253, 245, 0.88)');
+      topHi.addColorStop(1, 'rgba(255, 253, 245, 0)');
+      ctx.fillStyle = topHi;
       ctx.beginPath();
-      ctx.arc(x - r * 0.32, y - r * 0.34, Math.max(1.1, r * 0.16), 0, Math.PI * 2);
+      ctx.arc(x, y, r * 0.96, 0, Math.PI * 2);
       ctx.fill();
     }
 
     if (rollAngle !== 0 && r >= 6) {
-      ctx.fillStyle = 'rgba(183, 211, 242, 0.52)';
+      ctx.fillStyle = 'rgba(168, 200, 236, 0.48)';
       for (let k = 0; k < 3; k++) {
         const a = rollAngle + (k * Math.PI * 2) / 3;
         const sx = x + Math.cos(a) * r * 0.48;
@@ -4461,6 +5509,7 @@ export class ChristmasCompanionSystem {
     ctx.restore();
   }
 
+  /** 3D 暖木圆柱彩灯圣诞梯（带立体木杆高光 + 榫卯接触影 + 真实光学辉光彩灯珠！） */
   private drawFestiveLadder(
     ctx: CanvasRenderingContext2D,
     lad: LadderClimbData,
@@ -4471,59 +5520,112 @@ export class ChristmasCompanionSystem {
     const len = Math.max(24, Math.hypot(dx, dy));
     const nx = -dy / len;
     const ny = dx / len;
-    const halfW = 7.5;
+    const halfW = 8.0;
 
     ctx.save();
     ctx.lineCap = 'round';
 
-    for (const side of [-1, 1] as const) {
-      const ox = nx * halfW * side;
-      const oy = ny * halfW * side;
-      ctx.strokeStyle = '#1f7a47';
-      ctx.lineWidth = 3.2;
-      ctx.beginPath();
-      ctx.moveTo(lad.bottomX + ox, lad.bottomY + oy);
-      ctx.lineTo(lad.topX + ox, lad.topY + oy);
-      ctx.stroke();
+    // 梯脚雪窝接触影
+    ctx.fillStyle = 'rgba(42, 68, 112, 0.32)';
+    ctx.beginPath();
+    ctx.ellipse(lad.bottomX, lad.bottomY + 1, halfW + 4.5, 3.0, 0, 0, Math.PI * 2);
+    ctx.fill();
 
-      ctx.strokeStyle = '#3cc174';
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(lad.bottomX + ox - 0.6, lad.bottomY + oy);
-      ctx.lineTo(lad.topX + ox - 0.6, lad.topY + oy);
-      ctx.stroke();
-    }
-
+    // 3D 圆柱横档（先于立杆绘制以自然嵌套入两侧立杆中，带木质受光棱与榫头暗影）
     const rungCount = Math.max(2, Math.min(12, Math.round(len / 14)));
     for (let i = 1; i < rungCount; i++) {
       const t = i / rungCount;
       const cx = lerp(lad.bottomX, lad.topX, t);
       const cy = lerp(lad.bottomY, lad.topY, t);
+      const x0 = cx - nx * halfW;
+      const y0 = cy - ny * halfW;
+      const x1 = cx + nx * halfW;
+      const y1 = cy + ny * halfW;
 
-      ctx.strokeStyle = '#d98a42';
-      ctx.lineWidth = 2.4;
+      // 横档下方微投影
+      ctx.strokeStyle = 'rgba(42, 22, 8, 0.36)';
+      ctx.lineWidth = 3.2;
       ctx.beginPath();
-      ctx.moveTo(cx - nx * halfW, cy - ny * halfW);
-      ctx.lineTo(cx + nx * halfW, cy + ny * halfW);
+      ctx.moveTo(x0, y0 + 1.0);
+      ctx.lineTo(x1, y1 + 1.0);
       ctx.stroke();
 
-      const side = i % 2 === 0 ? 1 : -1;
-      const bx = cx + nx * (halfW + 1.4) * side;
-      const by = cy + ny * (halfW + 1.4) * side;
-      const color = LADDER_BULB_COLORS[i % LADDER_BULB_COLORS.length];
-      const twinkle = 0.65 + 0.35 * Math.sin(timeSec * 6.5 + i * 1.4);
+      // 暖胡桃圆木横档主体
+      ctx.strokeStyle = '#9c5b24';
+      ctx.lineWidth = 2.8;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.lineTo(x1, y1);
+      ctx.stroke();
 
-      ctx.save();
-      ctx.globalAlpha = twinkle * 0.45;
+      // 圆木受光顶棱高光
+      ctx.strokeStyle = '#f2be7a';
+      ctx.lineWidth = 1.0;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0 - 0.75);
+      ctx.lineTo(x1, y1 - 0.75);
+      ctx.stroke();
+    }
+
+    // 3D 圣诞松木双侧立杆（深底影 + 暖棕木柱 + 顶侧亮木高光）
+    for (const side of [-1, 1] as const) {
+      const ox = nx * halfW * side;
+      const oy = ny * halfW * side;
+      ctx.strokeStyle = 'rgba(34, 18, 6, 0.42)';
+      ctx.lineWidth = 4.4;
+      ctx.beginPath();
+      ctx.moveTo(lad.bottomX + ox + 0.7, lad.bottomY + oy + 0.8);
+      ctx.lineTo(lad.topX + ox + 0.7, lad.topY + oy + 0.8);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#7c4318';
+      ctx.lineWidth = 3.8;
+      ctx.beginPath();
+      ctx.moveTo(lad.bottomX + ox, lad.bottomY + oy);
+      ctx.lineTo(lad.topX + ox, lad.topY + oy);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#d9934c';
+      ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      ctx.moveTo(lad.bottomX + ox - 0.55, lad.bottomY + oy);
+      ctx.lineTo(lad.topX + ox - 0.55, lad.topY + oy);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(255, 232, 192, 0.58)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(lad.bottomX + ox - 1.05, lad.bottomY + oy);
+      ctx.lineTo(lad.topX + ox - 1.05, lad.topY + oy);
+      ctx.stroke();
+    }
+
+    // 缠绕在木梯两侧的真实光学辉光节日彩灯珠（灯座 + drawOpticalGlow + 玻璃亮芯！）
+    for (let i = 1; i < rungCount; i++) {
+      const t = i / rungCount;
+      const cx = lerp(lad.bottomX, lad.topX, t);
+      const cy = lerp(lad.bottomY, lad.topY, t);
+      const side = i % 2 === 0 ? 1 : -1;
+      const bx = cx + nx * (halfW + 1.8) * side;
+      const by = cy + ny * (halfW + 1.8) * side;
+      const color = LADDER_BULB_COLORS[i % LADDER_BULB_COLORS.length];
+      const twinkle = 0.68 + 0.32 * Math.sin(timeSec * 6.2 + i * 1.45);
+
+      // 迷你暗铜灯座
+      ctx.fillStyle = '#3b2814';
+      ctx.beginPath();
+      ctx.arc(bx - nx * 1.2 * side, by - ny * 1.2 * side, 1.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      drawOpticalGlow(ctx, bx, by, 7.2, color, 0.72 * twinkle, false);
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(bx, by, 4.4, 0, Math.PI * 2);
+      ctx.arc(bx, by, 2.05, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = 1;
+      ctx.fillStyle = 'rgba(255, 255, 248, 0.9)';
       ctx.beginPath();
-      ctx.arc(bx, by, 2.0, 0, Math.PI * 2);
+      ctx.arc(bx - 0.55, by - 0.55, 0.75, 0, Math.PI * 2);
       ctx.fill();
-      ctx.restore();
     }
 
     ctx.restore();
@@ -4569,24 +5671,28 @@ export class ChristmasCompanionSystem {
     ctx.restore();
   }
 
+  private drawSingleParticle(ctx: CanvasRenderingContext2D, p: CompanionParticle): void {
+    const alpha = clamp(1 - p.age / p.maxAge, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rotation);
+
+    if (p.kind === 'snow') {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(0, 0, p.size, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      this.drawFourPointStar(ctx, 0, 0, p.size, p.color);
+    }
+    ctx.restore();
+  }
+
   private drawParticles(ctx: CanvasRenderingContext2D, layer: 'ground' | 'window'): void {
     for (const p of this.particles) {
       if (p.layer !== layer) continue;
-      const alpha = clamp(1 - p.age / p.maxAge, 0, 1);
-      ctx.save();
-      ctx.globalAlpha = alpha;
-      ctx.translate(p.x, p.y);
-      ctx.rotate(p.rotation);
-
-      if (p.kind === 'snow') {
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(0, 0, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        this.drawFourPointStar(ctx, 0, 0, p.size, p.color);
-      }
-      ctx.restore();
+      this.drawSingleParticle(ctx, p);
     }
   }
 
