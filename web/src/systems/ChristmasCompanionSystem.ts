@@ -1407,7 +1407,7 @@ export class ChristmasCompanionSystem {
     const out: ObstacleRect[] = [];
     for (let i = 0; i < obstacles.length; i++) {
       const o = obstacles[i];
-      if (o.kind !== 'window' && o.kind !== 'mock-window') continue;
+      if (o.kind !== 'window') continue;
       if (o.width < MIN_COMPANION_WINDOW_WIDTH) continue;
       if (o.y < 0 || o.y > this.height - 28) continue;
       if (o.x + o.width <= 32 || o.x >= this.width - 32) continue;

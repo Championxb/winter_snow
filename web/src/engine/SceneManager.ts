@@ -5,7 +5,6 @@ import {
   type SoundChannelKey,
 } from '../audio/SoundEngine';
 import type { HostBridge } from '../bridge/HostBridge';
-import { MockDesktopIcons } from '../bridge/MockDesktopIcons';
 import { AdventCalendarSystem } from '../systems/AdventCalendarSystem';
 import { BackgroundRenderer } from '../systems/BackgroundRenderer';
 import {
@@ -159,7 +158,6 @@ export class SceneManager {
   private calendar: AdventCalendarSystem;
   private fx: FireworksAndSleigh;
   private trail = new StarTrailSystem();
-  private mockIcons: MockDesktopIcons;
   private controlCenter: ControlCenter;
 
   /** 来自 Windows 原生宿主推送的真实桌面图标/软件窗口矩形 */
@@ -266,13 +264,6 @@ export class SceneManager {
     this.calendar = new AdventCalendarSystem(this.width, this.height, initialState.calendar);
     this.fx = new FireworksAndSleigh(this.width, this.height);
 
-    this.mockIcons = new MockDesktopIcons(
-      this.width,
-      this.height,
-      !bridge.isWebViewHost() && this.settings.showMockIcons,
-      !bridge.isWebViewHost() && this.settings.showMockWindows
-    );
-
     // 窗口左右晃动清雪回调：同时震落站在该窗口雪顶上的小雪人、圣诞伙伴、窗上挂饰 + 播放雪碎音效！
     this.snow.setOnWindowShaken((obstacleId, impulseX) => {
       const obs = this.getEffectiveObstacles();
@@ -305,12 +296,6 @@ export class SceneManager {
           this.controlCenter.showToast('❄️ 窗口已关闭：顶部积雪正整块落下汇入底部雪堆！', 2200);
         }
       }
-    });
-
-    // 浏览器预览下点击模拟窗口关闭按钮（红点 / ×）时立即同步障碍物触发落雪！
-    this.mockIcons.setOnWindowClosed(() => {
-      this.syncEffectiveObstacles();
-      this.refreshControlCenterSnapshot();
     });
 
     this.controlCenter = new ControlCenter(uiRoot, bridge.isWebViewHost(), {
@@ -402,16 +387,6 @@ export class SceneManager {
             this.refreshControlCenterSnapshot();
           }
         }),
-      onReopenMockWindows: () =>
-        this.forwardOrRun('reopenMockWindows', undefined, () => {
-          const reopened = this.mockIcons.reopenAllWindows();
-          if (reopened > 0) {
-            this.syncEffectiveObstacles();
-            this.sound.playToggleClick();
-            this.controlCenter.showToast(`🪟 已重新打开 ${reopened} 个演示窗口，飘雪正重新在顶部堆积！`);
-            this.refreshControlCenterSnapshot();
-          }
-        }),
       onUpdateSnowman: (id, patch) =>
         this.forwardOrRun('updateSnowman', { id, patch }, () => {
           if (this.snowmen.updateStyle(id, patch)) {
@@ -437,21 +412,10 @@ export class SceneManager {
       onAddTree: (scale) =>
         this.forwardOrRun('addTree', { scale }, () => {
           this.sound.unlock();
-          if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-            const px = this.width * (0.22 + Math.random() * 0.56);
-            const py = this.height * (0.58 + Math.random() * 0.24);
-            const placed = this.background.place3DTreeAtScreen(px, py, this.settings.wallpaperId, this.settings.treeLightMode);
-            if (placed.placed) {
-              this.sound.playGiftChime();
-              this.controlCenter.showToast('🎄 已在 3D 雪谷地形种下一棵真立体圣诞树！');
-              this.refreshControlCenterSnapshot();
-              return;
-            }
-          }
           const rx = this.pickSmartTreeXRatio();
           this.trees.addTree(rx, scale, { lightMode: this.settings.treeLightMode });
           this.sound.playGiftChime();
-          this.controlCenter.showToast('🎄 已在雪街摆放一棵写实 3D 圣诞树！可勾选挂饰或拖拽移位');
+          this.controlCenter.showToast('🎄 已在雪街摆放一棵写实圣诞树！可勾选挂饰或拖拽移位');
           this.scheduleSave();
           this.refreshControlCenterSnapshot();
         }),
@@ -542,14 +506,8 @@ export class SceneManager {
       onSummonSleigh: () =>
         this.forwardOrRun('summonSleigh', undefined, () => {
           this.sound.unlock();
-          if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-            this.background.trigger3DSleigh(this.settings.wallpaperId);
-            this.sound.playBell(0.75, 1.2);
-            this.controlCenter.showToast('🦌 真 3D 圣诞老人驯鹿雪橇队飞越极夜雪谷！');
-          } else {
-            this.fx.summonSleigh(this.sound);
-            this.controlCenter.showToast('🦌 圣诞老人驯鹿雪橇启程，点击飘落的发光礼盒有惊喜！');
-          }
+          this.fx.summonSleigh(this.sound);
+          this.controlCenter.showToast('🦌 圣诞老人驯鹿雪橇启程，点击飘落的发光礼盒有惊喜！');
         }),
       onRequestHostEditMode: (openPanel, tab) => {
         if (this.bridge.isWebViewHost()) {
@@ -589,10 +547,6 @@ export class SceneManager {
     }
     this.bindEvents();
     this.refreshControlCenterSnapshot();
-
-    if (bridge.env === 'browser' && !this.standalonePanel && !this.windowFxOverlay) {
-      this.setEditMode(true, false);
-    }
 
     this.bridge.onMessage((msg) => this.handleHostMessage(msg));
     this.bridge.postToHost({ type: 'ready' });
@@ -1262,9 +1216,6 @@ export class SceneManager {
           }
         }
         break;
-      case 'localAudioPicked':
-        // 背景音乐已停用，忽略旧消息
-        break;
       case 'command':
         this.handleCommand(msg.name);
         break;
@@ -1372,15 +1323,6 @@ export class SceneManager {
         }
         break;
       }
-      case 'reopenMockWindows': {
-        const reopened = this.mockIcons.reopenAllWindows();
-        if (reopened > 0) {
-          this.syncEffectiveObstacles();
-          this.sound.playToggleClick();
-          this.refreshControlCenterSnapshot(true);
-        }
-        break;
-      }
       case 'updateSnowman':
         if (typeof p.id === 'string' && p.patch && typeof p.patch === 'object') {
           if (this.snowmen.updateStyle(p.id, p.patch as Parameters<SnowmanSystem['updateStyle']>[1])) {
@@ -1405,21 +1347,11 @@ export class SceneManager {
         break;
       case 'addTree': {
         this.sound.unlock();
-        if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-          const px = this.width * (0.22 + Math.random() * 0.56);
-          const py = this.height * (0.58 + Math.random() * 0.24);
-          if (this.background.place3DTreeAtScreen(px, py, this.settings.wallpaperId, this.settings.treeLightMode).placed) {
-            this.sound.playGiftChime();
-            this.controlCenter.showToast('🎄 已在 3D 雪谷地形种下一棵真立体圣诞树！');
-            this.refreshControlCenterSnapshot(true);
-            break;
-          }
-        }
         const scale = (p.scale as 'sm' | 'md' | 'lg') || 'md';
         const rx = this.pickSmartTreeXRatio();
         this.trees.addTree(rx, scale, { lightMode: this.settings.treeLightMode });
         this.sound.playGiftChime();
-        this.controlCenter.showToast('🎄 已在雪街摆放一棵写实 3D 圣诞树！');
+        this.controlCenter.showToast('🎄 已在雪街摆放一棵写实圣诞树！');
         this.scheduleSave();
         this.refreshControlCenterSnapshot(true);
         break;
@@ -1552,12 +1484,7 @@ export class SceneManager {
         break;
       case 'summonSleigh':
         this.sound.unlock();
-        if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-          this.background.trigger3DSleigh(this.settings.wallpaperId);
-          this.sound.playBell(0.75, 1.2);
-        } else {
-          this.fx.summonSleigh(this.sound);
-        }
+        this.fx.summonSleigh(this.sound);
         break;
       case 'requestClose':
         this.setEditMode(false, false);
@@ -1572,12 +1499,7 @@ export class SceneManager {
     } else if (name === 'fireworksBurst') {
       this.fx.launchBurstGroup(this.sound);
     } else if (name === 'summonSleigh') {
-      if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-        this.background.trigger3DSleigh(this.settings.wallpaperId);
-        this.sound.playBell(0.75, 1.2);
-      } else {
-        this.fx.summonSleigh(this.sound);
-      }
+      this.fx.summonSleigh(this.sound);
     } else if (name === 'openSettings' || name === 'openControlCenter') {
       this.setEditMode(true, false, true);
     } else if (name === 'toggleSnowing') {
@@ -1653,10 +1575,6 @@ export class SceneManager {
       this.sound.setChannelToggles(this.settings.soundChannels);
     }
 
-    if (!this.bridge.isWebViewHost()) {
-      this.mockIcons.setEnabled(this.settings.showMockIcons, this.settings.showMockWindows);
-    }
-
     if (patch.showDockPill !== undefined && !this.windowFxOverlay) {
       this.controlCenter.setDockPillVisible(Boolean(patch.showDockPill));
       if (this.bridge.isWebViewHost() && !this.standalonePanel) {
@@ -1711,7 +1629,6 @@ export class SceneManager {
   private clearDecorations(): void {
     this.snowmen.clearAll(true, true, this.sound);
     this.trees.clearAll();
-    this.background.clearPlaced3DTrees();
     this.garlands.clearAll();
     this.calendar.setPlaced(false);
     this.controlCenter.hideSnowmanPopover();
@@ -1743,12 +1660,10 @@ export class SceneManager {
     const gCounts = this.garlands.getCounts();
     const total =
       this.trees.getTrees().length +
-      this.background.getPlaced3DTreeCount() +
       gCounts.garlands +
       gCounts.ornaments +
       (this.calendar.getData().placed ? 1 : 0);
     this.trees.clearAll();
-    this.background.clearPlaced3DTrees();
     this.garlands.clearAll();
     this.calendar.setPlaced(false);
     if (total > 0) {
@@ -1772,7 +1687,6 @@ export class SceneManager {
     this.companions.clearBuiltSnowmen();
     this.snowmen.clearAll(true, true, this.sound);
     this.trees.clearAll();
-    this.background.clearPlaced3DTrees();
     this.garlands.clearAll();
     this.calendar.setPlaced(false);
     this.currentTool = 'ambient';
@@ -1856,14 +1770,6 @@ export class SceneManager {
         ) {
           this.controlCenter.showToast('🌿 已清理 1 根掉落小树枝', 1800);
           this.syncInteractiveZones();
-          this.refreshControlCenterSnapshot(true);
-        }
-      },
-      onDelete3DTreeAt: (tx, ty) => {
-        if (this.background.remove3DTreeAtScreen(tx, ty, this.settings.wallpaperId)) {
-          this.snow.spawnSnowBurst(tx, ty, 16, 0, -28);
-          this.sound.playToggleClick();
-          this.controlCenter.showToast('🎄 已移除 1 棵 3D 地形圣诞树', 2000);
           this.refreshControlCenterSnapshot(true);
         }
       },
@@ -2078,14 +1984,7 @@ export class SceneManager {
       return true;
     }
 
-    // 4. 右键额外摆放圣诞树（3D 或 2D 写实树）-> 移除
-    if (this.background.remove3DTreeAtScreen(x, y, this.settings.wallpaperId)) {
-      this.snow.spawnSnowBurst(x, y, 16, 0, -28);
-      this.sound.playToggleClick();
-      this.controlCenter.showToast('🎄 已右键移除 1 棵 3D 地形圣诞树', 2000);
-      this.refreshControlCenterSnapshot(true);
-      return true;
-    }
+    // 4. 右键额外摆放圣诞树 -> 移除
     const treeId = this.trees.hitTest(x, y, this.heightmap);
     if (treeId && this.trees.removeById(treeId)) {
       this.snow.spawnSnowBurst(x, y, 16, 0, -28);
@@ -2153,14 +2052,6 @@ export class SceneManager {
         list.push(obs);
       }
     }
-    if (!this.bridge.isWebViewHost()) {
-      list.push(
-        ...this.mockIcons.getObstacles(
-          this.settings.showMockIcons && this.settings.iconSnowEnabled,
-          this.settings.showMockWindows && this.settings.windowSnowEnabled
-        )
-      );
-    }
     return list;
   }
 
@@ -2171,9 +2062,6 @@ export class SceneManager {
       if (obs.kind === 'window') {
         list.push(obs);
       }
-    }
-    if (!this.bridge.isWebViewHost() && this.settings.showMockWindows) {
-      list.push(...this.mockIcons.getObstacles(false, true));
     }
     return list;
   }
@@ -2380,7 +2268,7 @@ export class SceneManager {
     // 9. 软件窗口顶雪条（启用窗雪时支持新窗口薄雪立即堆雪人，且避开右上角 180px 控制按钮区！）
     if (this.settings.windowSnowEnabled) {
       for (const obs of obstacles) {
-        if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+        if (obs.kind !== 'window') continue;
         const winSnow = this.snow.getWindowSnowDepth(obs.id);
         const padH = Math.round(Math.max(20, winSnow + 22));
         const usableW = Math.round(obs.width - 180 - 8);
@@ -2589,16 +2477,6 @@ export class SceneManager {
     }
 
     if (this.currentTool === 'tree') {
-      if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-        const placed = this.background.place3DTreeAtScreen(x, y, this.settings.wallpaperId, this.settings.treeLightMode);
-        if (placed.placed) {
-          this.snow.spawnSnowBurst(x, y, 16, 0, -32);
-          this.sound.playGiftChime();
-          this.controlCenter.showToast('🎄 已在 3D 雪坡深度处种下一棵立体圣诞树！', 2200);
-          this.refreshControlCenterSnapshot();
-          return;
-        }
-      }
       if (this.trees.tryPointerDown(x, y, this.heightmap)) {
         this.refreshControlCenterSnapshot();
         return;
@@ -2673,11 +2551,6 @@ export class SceneManager {
     // 4. 点击驯鹿雪橇空投的闪烁礼盒：爆开礼花并蹦出真实可互动圣诞物品（零画布/Toast 文字，优先于雪地滚球）
     if (this.fx.tryClickGift(x, y, this.sound, (ev) => this.handleGiftOpened(ev))) {
       this.syncInteractiveZones();
-      return;
-    }
-
-    // 4b. 浏览器预览模式下，允许直接拖动/晃动模拟软件窗口与模拟图标！
-    if (!this.bridge.isWebViewHost() && this.mockIcons.tryPointerDown(x, y)) {
       return;
     }
 
@@ -2769,12 +2642,6 @@ export class SceneManager {
 
     if (this.trees.isDragging()) {
       this.trees.tryPointerMove(x);
-      return;
-    }
-
-    if (this.mockIcons.isDragging()) {
-      this.mockIcons.tryPointerMove(x, y, this.width, this.height);
-      this.syncEffectiveObstacles();
       return;
     }
 
@@ -2871,11 +2738,6 @@ export class SceneManager {
 
     if (this.trees.tryPointerUp()) {
       this.scheduleSave();
-      return;
-    }
-
-    if (this.mockIcons.tryPointerUp()) {
-      this.syncEffectiveObstacles();
       return;
     }
 
@@ -3002,25 +2864,6 @@ export class SceneManager {
       }
     }
 
-    // 4a. Three.js 真 3D 实体世界射线交互：点击建筑开关灯、点击圣诞树摇雪响铃并从树冠落枝
-    if (!this.isTransparentOverlayActive() && this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-      const hit3d = this.background.handle3DWorldClick(x, y, this.settings.wallpaperId);
-      if (hit3d.kind === 'building') {
-        this.sound.playToggleClick();
-        return;
-      }
-      if (hit3d.kind === 'tree') {
-        const bx = hit3d.screenX ?? x;
-        const by = hit3d.screenY ?? y;
-        this.snow.spawnSnowBurst(bx, by, 26, this.settings.windStrength * 0.4, -38);
-        this.snowmen.spawnFallingBranch(bx, by);
-        this.sound.playTreeRustle(0.85);
-        this.sound.playBell(0.68, 1.15);
-        this.syncInteractiveZones();
-        return;
-      }
-    }
-
     // 4b. 点击原生或插画主圣诞树：弹性摇树、摇雪、清脆铃声与松针摇曳声并从树冠真实枝干位置摇落 1 根小树枝
     const heroTreeHit = this.background.hitTestHeroTree(x, y, this.settings.wallpaperId);
     if (heroTreeHit.hit && !this.isTransparentOverlayActive()) {
@@ -3078,12 +2921,7 @@ export class SceneManager {
     this.controlCenter.hideSnowmanPopover();
     const now = performance.now();
     if (y < this.height * 0.34 && now - this.lastClickAt < 320) {
-      if (this.background.isThree3DWorldActive(this.settings.wallpaperId)) {
-        this.background.trigger3DSleigh(this.settings.wallpaperId);
-        this.sound.playBell(0.75, 1.2);
-      } else {
-        this.fx.summonSleigh(this.sound);
-      }
+      this.fx.summonSleigh(this.sound);
     } else if (!this.isTransparentOverlayActive()) {
       this.fx.launchFirework(x, y, this.sound);
     }
@@ -3110,14 +2948,14 @@ export class SceneManager {
   private buildSnapshot(): ControlCenterSnapshot {
     const gCounts = this.garlands.getCounts();
     const obstacles = this.getEffectiveObstacles();
-    const localWindowsDetected = obstacles.filter((o) => o.kind === 'window' || o.kind === 'mock-window').length;
+    const localWindowsDetected = obstacles.filter((o) => o.kind === 'window').length;
     const windowsDetected =
       this.hostTrackedWindowCount !== null ? this.hostTrackedWindowCount : localWindowsDetected;
     const selectedSmId = this.snowmen.getSelectedId();
     const snowmenCount = this.snowmen.getSnowmanCount();
     const looseSnowballs = this.snowmen.getLooseStackCount();
     const branchesCount = this.snowmen.getBranchCount();
-    const treesCount = this.trees.getTrees().length + this.background.getPlaced3DTreeCount();
+    const treesCount = this.trees.getTrees().length;
     const calendarPlaced = this.calendar.getData().placed;
     const cleanupCounts: CleanupCounts = {
       snowmen: snowmenCount,
@@ -3150,7 +2988,6 @@ export class SceneManager {
         hasTwoBallStack: this.snowmen.getLooseStacks().some((st) => st.balls.length === 2),
         trees: treesCount,
         windowsDetected,
-        closedMockWindows: this.bridge.isWebViewHost() ? 0 : this.mockIcons.getClosedWindowCount(),
         nextPlowSeconds: this.plow.getSecondsUntilNextPlow(this.settings.plowIntervalSec),
         plowActive: this.plow.isActive(),
       },
@@ -3354,16 +3191,6 @@ export class SceneManager {
           this.refreshControlCenterSnapshot(true);
           return { hitObject: true, objectLabel: '圣诞树' };
         }
-      }
-      if (
-        this.background.isThree3DWorldActive(this.settings.wallpaperId) &&
-        this.background.remove3DTreeAtScreen(x, y, this.settings.wallpaperId)
-      ) {
-        this.snow.spawnSnowBurst(x, y, 24, impact.vx * 0.2, -65);
-        this.sound.playTreeRustle(0.85);
-        this.sound.playGiftImpact();
-        this.refreshControlCenterSnapshot(true);
-        return { hitObject: true, objectLabel: '3D 圣诞树' };
       }
     }
 
@@ -3631,8 +3458,7 @@ export class SceneManager {
     const gCounts = this.garlands.getCounts();
     const ambientTreeCount =
       (this.isTransparentOverlayActive() ? 0 : 1) +
-      this.trees.getTrees().length +
-      this.background.getPlaced3DTreeCount();
+      this.trees.getTrees().length;
     const ambientBellDecorCount =
       gCounts.garlands +
       gCounts.ornaments +
@@ -3751,10 +3577,7 @@ export class SceneManager {
     // L4：极前景色调匹配雪松视差框景 (1.62x~1.66x 哔站级最高层间位移 + 红金微灯 + 随风轻摇！)
     this.background.renderNearParallaxLayer(ctx, t, this.settings, forceTransparent, idleWpOverride);
 
-    // L5：桌面核心互动层 —— 极简磨砂文件管理器窗 + 固定路面底雪与双排车辙印
-    if (!this.idlePreviewActive) {
-      this.mockIcons.render(ctx);
-    }
+    // L5：桌面核心互动层 —— 固定路面底雪与双排车辙印
     this.heightmap.render(ctx, t, this.settings.bottomSnowEnabled, activeDepthCfg?.snowTint, true);
 
     // L6：真实/模拟软件窗口顶边立体雪檐、晶莹冰凌与物理悬链线圣诞彩条/边角挂饰（若宿主已启置顶伴生透明特效层，则底层跳过软件窗口叠加防重影！）

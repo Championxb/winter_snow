@@ -47,8 +47,7 @@ export type EntityEditorCardData =
   | { kind: 'ornament'; data: OrnamentData }
   | { kind: 'calendar'; data: AdventCalendarData }
   | { kind: 'loose-ball'; x: number; y: number; hasTwoBallStack: boolean; ballCount: number }
-  | { kind: 'branch'; x: number; y: number }
-  | { kind: 'tree-3d'; x: number; y: number };
+  | { kind: 'branch'; x: number; y: number };
 
 /** 右键编辑小卡片的扩展回调（未提供时回退至 ControlCenterCallbacks） */
 export interface EntityEditorActions {
@@ -68,7 +67,6 @@ export interface EntityEditorActions {
   onDeleteOrnament?: (id: string) => void;
   onDeleteLooseBallAt?: (x: number, y: number) => void;
   onDeleteBranchAt?: (x: number, y: number) => void;
-  onDelete3DTreeAt?: (x: number, y: number) => void;
   onClose?: () => void;
 }
 
@@ -87,7 +85,6 @@ export interface ControlCenterSnapshot {
     hasTwoBallStack: boolean;
     trees: number;
     windowsDetected: number;
-    closedMockWindows: number;
     nextPlowSeconds: number;
     plowActive: boolean;
   };
@@ -116,7 +113,6 @@ export interface ControlCenterCallbacks {
   onStringAllWindows: () => void;
   onPlaceSingleSnowball: (size: 'lg' | 'md' | 'sm', target: 'ground' | 'window' | 'stack-next') => void;
   onFinishTwoBallSnowman: () => void;
-  onReopenMockWindows: () => void;
   onUpdateSnowman: (
     id: string,
     patch: Partial<{
@@ -848,7 +844,6 @@ export class ControlCenter {
         <span class="dtd-btn-icon" aria-hidden="true">${svgIcon('plow', 14)}</span>
         <span class="dtd-btn-label">铲雪车</span>
       </button>
-      ${this.isWebViewHost ? '' : `<button type="button" class="dtd-pill-btn dtd-expandable hidden" data-reopen-wins="1" title="演示窗"><span class="dtd-btn-icon" aria-hidden="true">${svgIcon('window', 14)}</span><span class="dtd-btn-label">演示窗</span></button>`}
       <button type="button" class="dtd-pill-btn dtd-expandable hide-btn" data-hide-dock="1" title="隐藏快捷条" aria-label="隐藏快捷条">${svgIcon('hide', 14)}</button>
     `;
     this.dockControlBtn = this.dockPillEl.querySelector('[data-open-cc]') as HTMLButtonElement;
@@ -1124,8 +1119,6 @@ export class ControlCenter {
       }, 2400);
       this.cb.onSummonPlow();
       this.syncDockButtonStates();
-    } else if (btn.dataset.reopenWins) {
-      this.cb.onReopenMockWindows();
     } else if (btn.dataset.hideDock) {
       this.setDockPillVisible(false);
       window.chrome?.webview?.postMessage({ type: 'setDockPillVisible', visible: false });
@@ -1620,13 +1613,6 @@ export class ControlCenter {
         bodyHtml = '';
         break;
       }
-      case 'tree-3d': {
-        titleIcon = 'tree';
-        titleText = '圣诞树';
-        removeLabel = '移除';
-        bodyHtml = '';
-        break;
-      }
     }
 
     const canDrag = typeof this.entityEditorActions.onStartDrag === 'function';
@@ -1695,9 +1681,6 @@ export class ControlCenter {
             break;
           case 'branch':
             this.entityEditorActions.onDeleteBranchAt?.(cur.x, cur.y);
-            break;
-          case 'tree-3d':
-            this.entityEditorActions.onDelete3DTreeAt?.(cur.x, cur.y);
             break;
         }
         this.hideEntityEditorCard();
@@ -1879,19 +1862,9 @@ export class ControlCenter {
       };
     }
 
-    const hideDock = !this.dockPillVisible || (!this.isWebViewHost && this.open);
+    const hideDock = !this.dockPillVisible;
     this.dockPillEl.classList.toggle('hidden', hideDock);
     this.syncDockButtonStates();
-    if (!this.isWebViewHost) {
-      const reopenBtn = this.dockPillEl.querySelector<HTMLButtonElement>('[data-reopen-wins]');
-      if (reopenBtn) {
-        const closedCount = this.snapshot?.counts.closedMockWindows ?? 0;
-        reopenBtn.classList.toggle('hidden', closedCount === 0);
-        if (closedCount > 0) {
-          reopenBtn.title = `重开演示窗口 (${closedCount})`;
-        }
-      }
-    }
   }
 
   private bindHeaderDragging(): void {
@@ -2498,20 +2471,6 @@ export class ControlCenter {
             <span class="cc-lbl-ico">${svgIcon('plow', 13)}自动铲雪</span>
             <input type="checkbox" data-check="autoPlow" ${s.autoPlow ? 'checked' : ''} />
           </label>
-          ${
-            !this.isWebViewHost
-              ? `
-              <label class="cc-switch-chip">
-                <span class="cc-lbl-ico">${svgIcon('window', 13)}演示窗</span>
-                <input type="checkbox" data-check="showMockWindows" ${s.showMockWindows ? 'checked' : ''} />
-              </label>
-              <label class="cc-switch-chip">
-                <span class="cc-lbl-ico">${svgIcon('folder', 13)}演示图标</span>
-                <input type="checkbox" data-check="showMockIcons" ${s.showMockIcons ? 'checked' : ''} />
-              </label>
-            `
-              : ''
-          }
         </div>
         <div class="cc-form-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--cc-hairline)">
           <span class="cc-lbl-ico">${svgIcon('clock', 13)}铲雪周期</span>
@@ -2531,11 +2490,6 @@ export class ControlCenter {
           </div>
           <input class="settings-slider" type="range" min="50" max="180" step="10" value="${Math.round(s.plowSpeed ?? 100)}" data-range="plowSpeed" aria-label="铲雪车速度" />
         </div>
-        ${
-          !this.isWebViewHost && snap.counts.closedMockWindows > 0
-            ? `<div class="cc-btn-row" style="margin-top:8px"><button type="button" class="cc-btn" data-reopen-mock-wins="1">${svgIcon('window', 13)}<span>重开演示窗 (${snap.counts.closedMockWindows})</span></button></div>`
-            : ''
-        }
       </div>
 
       <div class="cc-card">
@@ -3013,10 +2967,6 @@ export class ControlCenter {
       const plowIntBtn = target.closest<HTMLElement>('[data-plow-interval]');
       if (plowIntBtn?.dataset.plowInterval) {
         this.cb.onPatchSettings({ plowIntervalSec: Number(plowIntBtn.dataset.plowInterval) });
-        return;
-      }
-      if (target.closest('[data-reopen-mock-wins]')) {
-        this.cb.onReopenMockWindows();
         return;
       }
       if (snap.selectedSnowman) {

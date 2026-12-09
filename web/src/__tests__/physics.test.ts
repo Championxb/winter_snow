@@ -374,12 +374,12 @@ describe('GarlandBellSystem & ChristmasTreeSystem & Persistence', () => {
     const treeSys = new ChristmasTreeSystem(1280, 720, preset.trees);
     expect(treeSys.getTrees().length).toBe(1);
 
-    // 验证全新 A×B 旗舰场景及既有 4 套原生分层动效壁纸与主树原生交互命中
+    // 验证保留的 2 套原生分层动效壁纸与主树原生交互命中
     expect(isNativeSceneId('native-ab-glass-valley')).toBe(true);
     expect(isNativeSceneId('native-golden-valley')).toBe(true);
-    expect(isNativeSceneId('native-twilight-meadow')).toBe(true);
-    expect(isNativeSceneId('native-chapel-plaza')).toBe(true);
-    expect(isNativeSceneId('native-alpine-starlight')).toBe(true);
+    expect(isNativeSceneId('native-twilight-meadow')).toBe(false);
+    expect(isNativeSceneId('native-chapel-plaza')).toBe(false);
+    expect(isNativeSceneId('native-alpine-starlight')).toBe(false);
 
     const nativeScenes = new NativeChristmasScenes(1280, 720);
     const bounds = nativeScenes.getHeroTreeBounds('native-ab-glass-valley', 0, 0);
@@ -1033,30 +1033,6 @@ describe('Three.js 真 3D 实体世界、铲雪车分离清雪与 6 款经典晶
     const dist = snow.getCrystalFlakeDistribution();
     const usedVariants = Object.values(dist).filter((c) => c > 0).length;
     expect(usedVariants).toBeGreaterThanOrEqual(4);
-  });
-
-  it('Three.js 真 3D 世界（native-3d-world）在无 WebGL/jsdom 下安全降级且支持 6 栋独立建筑、远近地形种树与 3D 雪橇触发', () => {
-    const bg = new BackgroundRenderer(1280, 720);
-    expect(bg.isThree3DWorldActive('native-3d-world')).toBe(true);
-    expect(bg.isThree3DWorldActive('native-ab-glass-valley')).toBe(false);
-
-    // 推进一帧相机更新确保射线矩阵就绪
-    bg.update(0.016, 0.5, 0.5, DEFAULT_SETTINGS, true);
-
-    const lights = bg.get3DBuildingLightStates();
-    expect(Object.keys(lights).length).toBeGreaterThanOrEqual(6);
-
-    // 远近两处 3D 地形分别放置真 3D 圣诞树
-    const nearTree = bg.place3DTreeAtScreen(460, 560, 'native-3d-world', 'festive');
-    const farTree = bg.place3DTreeAtScreen(360, 410, 'native-3d-world', 'warm');
-    expect(nearTree.placed || farTree.placed).toBe(true);
-    expect(bg.getPlaced3DTreeCount()).toBeGreaterThanOrEqual(1);
-
-    expect(bg.clearPlaced3DTrees()).toBeGreaterThanOrEqual(1);
-    expect(bg.getPlaced3DTreeCount()).toBe(0);
-
-    // 触发真 3D 立体驯鹿圣诞老人雪橇
-    expect(bg.trigger3DSleigh('native-3d-world')).toBe(true);
   });
 });
 

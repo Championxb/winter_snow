@@ -1,10 +1,9 @@
 /**
- * 圣诞桌面伴侣 · Deck the Desktop（WinterGlow 复刻升级版）核心共享类型定义
- * 参考 https://www.cognitivedistortion.com/screensavers/christmas
- * 支持：透明置顶穿透伴侣模式 / 底层动态壁纸模式 / 空闲屏保模式 / 浏览器预览模式
+ * 圣诞桌面伴侣 · 冬夜圣诞桌景（Windows 原生 WebView2 宿主专用）核心共享类型定义
+ * 支持：透明置顶穿透伴侣模式 / 底层动态壁纸模式 / 空闲屏保模式
  */
 
-export type HostEnvironment = 'webview2' | 'wallpaper-engine' | 'lively' | 'browser';
+export type HostEnvironment = 'webview2';
 
 /** 运行层模式：overlay = 透明置顶覆盖在真实软件窗口上（Deck the Desktop 模式）；wallpaper = 嵌入桌面底层 WorkerW */
 export type RunMode = 'overlay' | 'wallpaper';
@@ -137,7 +136,7 @@ export interface ObstacleRect {
   y: number;
   width: number;
   height: number;
-  kind: 'icon' | 'window' | 'mock-icon' | 'mock-window';
+  kind: 'icon' | 'window';
   label?: string;
   zIndex?: number;
   /** 窗口/图标实时速度（px/s，由宿主或前端物理运动学计算） */
@@ -434,8 +433,6 @@ export interface WallpaperSettings {
   auroraIntensity: number;    // 0 ~ 100 (%)
   treeLightMode: TreeLightMode;
   houseLightsOn: boolean;
-  showMockIcons: boolean;     // 浏览器预览下的模拟文件图标
-  showMockWindows: boolean;   // 浏览器预览下的模拟可拖拽/可晃动软件窗口
   showCountdown: boolean;     // 极简右上角时钟
   showDockPill?: boolean;     // 右下角极简快捷条显示/隐藏（托盘可随时切换）
   soundEnabled: boolean;
@@ -517,8 +514,6 @@ export const DEFAULT_SETTINGS: WallpaperSettings = {
   auroraIntensity: 38,
   treeLightMode: 'warm',
   houseLightsOn: true,
-  showMockIcons: false,
-  showMockWindows: true,
   showCountdown: false,
   showDockPill: true,
   soundEnabled: true,
@@ -564,7 +559,6 @@ export type HostToWebMessage =
   | { type: 'visibility'; paused: boolean }
   | { type: 'settingsPatch'; patch: Partial<WallpaperSettings> }
   | { type: 'syncOverlayEntities'; snowmen?: SnowmanData[]; settings?: Partial<WallpaperSettings> }
-  | { type: 'localAudioPicked'; tracks: LocalMusicTrackMeta[] }
   | {
       type: 'command';
       name:
@@ -601,6 +595,4 @@ export type WebToHostMessage =
   | { type: 'panelSnapshot'; snapshot: unknown }
   | { type: 'viewportMetrics'; cssWidth: number; cssHeight: number; dpr: number }
   | { type: 'crossScreenRelay'; relay: CrossScreenRelayPayload }
-  | { type: 'pickLocalAudio' }
-  | { type: 'deleteLocalAudio'; fileName: string }
-  | { type: 'requestHostAction'; action: 'toggleAutoStart' | 'exportWebPack' | 'openConfigFolder' | 'previewScreenSaver' };
+  | { type: 'requestHostAction'; action: 'toggleAutoStart' | 'openConfigFolder' | 'previewScreenSaver' };

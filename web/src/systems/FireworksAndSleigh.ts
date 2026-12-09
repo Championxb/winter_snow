@@ -933,7 +933,7 @@ export class FireworksAndSleigh {
 
     const extSound = sound as SleighAudioExt;
     const windowObstacles = (obstacles ?? []).filter(
-      (o) => (o.kind === 'window' || o.kind === 'mock-window') && o.width >= 50
+      (o) => o.kind === 'window' && o.width >= 50
     );
 
     for (let i = this.gifts.length - 1; i >= 0; i--) {

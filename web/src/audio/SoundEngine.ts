@@ -102,14 +102,6 @@ export interface AmbientDebugState {
   lastContext: SceneAmbientAudioContext | null;
 }
 
-/** @deprecated 背景八音盒音乐已停用，保留静态导出仅作过渡期类型兼容，SoundEngine 不再演奏任何背景音乐 */
-export {
-  BUILTIN_CHRISTMAS_TRACKS,
-  DEFAULT_TRACK_ID,
-  type BuiltinMusicTrack,
-  type BuiltinTrackId,
-} from './ChristmasPlaylist';
-
 /** @deprecated 背景八音盒音乐已停用，保留空壳类型仅作过渡期类型兼容 */
 export type MusicTrackSource = 'builtin' | 'local';
 /** @deprecated 背景八音盒音乐已停用 */

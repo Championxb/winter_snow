@@ -1023,10 +1023,10 @@ export class SnowmanSystem {
 
     if (surface === 'window') {
       const win = obstacleId
-        ? obsList.find((o) => o.id === obstacleId && (o.kind === 'window' || o.kind === 'mock-window'))
+        ? obsList.find((o) => o.id === obstacleId && o.kind === 'window')
         : obsList.find(
             (o) =>
-              (o.kind === 'window' || o.kind === 'mock-window') &&
+              o.kind === 'window' &&
               clampedX >= o.x + 12 &&
               clampedX <= this.getWindowSafeRightX(o)
           );
@@ -1378,7 +1378,7 @@ export class SnowmanSystem {
     let bestWin: SnowBuildSurfaceHit | null = null;
     let bestWinDy = Infinity;
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       const safeRightX = this.getWindowSafeRightX(obs);
       if (x < obs.x + 8 || x > safeRightX) continue;
       const winSnow = getWindowSnowDepth
@@ -1960,7 +1960,7 @@ export class SnowmanSystem {
     let bestWin: SupportEvaluation | null = null;
 
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       if (excludeObstacleId && obs.id === excludeObstacleId) continue;
       // 水平方向只要雪球底座有一点与窗口顶面有接触投影就纳入评估（边缘放置才能触发真实倾倒！）
       if (x + footHalfW * 0.92 < obs.x || x - footHalfW * 0.92 > obs.x + obs.width) continue;
@@ -3261,7 +3261,7 @@ export class SnowmanSystem {
     let ballR = radius;
 
     if (target === 'window') {
-      const wins = obstacles.filter((o) => o.kind === 'window' || o.kind === 'mock-window');
+      const wins = obstacles.filter((o) => o.kind === 'window');
       if (wins.length > 0) {
         const win = wins[Math.floor(Math.random() * wins.length)];
         anchorMode = 'window';
@@ -3840,7 +3840,7 @@ export class SnowmanSystem {
   ): { win: ObstacleRect; ratio: number } | null {
     let best: { win: ObstacleRect; ratio: number; dy: number } | null = null;
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       if (x >= obs.x - 14 && x <= obs.x + obs.width + 14 && y >= obs.y - 68 && y <= obs.y + 36) {
         const dy = Math.abs(y - obs.y);
         if (!best || dy < best.dy) {
@@ -4684,7 +4684,7 @@ export class SnowmanSystem {
           const candidates = obstacles
             .filter(
               (o) =>
-                (o.kind === 'window' || o.kind === 'mock-window') &&
+                o.kind === 'window' &&
                 o.id !== it.ignoreObstacleId &&
                 it.worldX >= o.x - effR * 0.56 &&
                 it.worldX <= o.x + o.width + effR * 0.56
@@ -4834,7 +4834,7 @@ export class SnowmanSystem {
         let landedWin = false;
         if (st.fallVy >= 0) {
           for (const obs of obstacles) {
-            if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+            if (obs.kind !== 'window') continue;
             if (obs.id === st.ignoreObstacleId) continue;
             if (st.fallX < obs.x - baseR * 0.45 || st.fallX > obs.x + obs.width + baseR * 0.45) continue;
             const surfY = this.getWindowSurfaceY(obs, clamp(st.fallX, obs.x + 2, obs.x + obs.width - 2));
@@ -4965,7 +4965,7 @@ export class SnowmanSystem {
 
         let landedOnWin = false;
         for (const obs of obstacles) {
-          if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+          if (obs.kind !== 'window') continue;
           if (
             br.x >= obs.x + 18 &&
             br.x <= obs.x + obs.width - 18 &&
@@ -6385,7 +6385,7 @@ export class SnowmanSystem {
       if (heightmap) {
         let surfY = heightmap.getSurfaceY(a.x) - 2;
         for (const obs of obstacles) {
-          if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+          if (obs.kind !== 'window') continue;
           if (a.x >= obs.x + 6 && a.x <= obs.x + obs.width - 6 && a.y <= obs.y + 10) {
             surfY = Math.min(surfY, obs.y - 2);
           }

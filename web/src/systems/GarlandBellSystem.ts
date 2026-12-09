@@ -340,7 +340,7 @@ export class GarlandBellSystem {
   public stringAllWindows(obstacles: ObstacleRect[], sound?: SoundEngine): number {
     let added = 0;
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       const already = this.garlands.some((g) => g.data.attachedWindowId === obs.id);
       if (already) continue;
 
@@ -671,7 +671,7 @@ export class GarlandBellSystem {
     // 若落在某可见软件窗口边框/内部附近，自动绑定该窗口随动；否则以自由锚点稳定悬挂于目标坐标
     const hitWin = obstacles.find(
       (obs) =>
-        (obs.kind === 'window' || obs.kind === 'mock-window') &&
+        obs.kind === 'window' &&
         cx >= obs.x - 6 &&
         cx <= obs.x + obs.width + 6 &&
         cy >= obs.y - 8 &&
@@ -815,7 +815,7 @@ export class GarlandBellSystem {
 
     // 2. 磁吸到真实/模拟软件窗口或桌面图标的关键边缘点
     for (const obs of obstacles) {
-      const isWin = obs.kind === 'window' || obs.kind === 'mock-window';
+      const isWin = obs.kind === 'window';
       const pts: Array<[number, number, number, number, string]> = isWin
         ? [
             [obs.x + 8, obs.y + 4, 8 / obs.width, 4 / obs.height, '窗口左上'],
@@ -947,7 +947,7 @@ export class GarlandBellSystem {
 
     // 2. 打开的软件窗口顶框/窗角/底边与桌面图标顶边
     for (const obs of obstacles) {
-      const isWin = obs.kind === 'window' || obs.kind === 'mock-window';
+      const isWin = obs.kind === 'window';
       const safeW = Math.max(1, obs.width);
       const safeH = Math.max(1, obs.height);
       const topY = Math.max(3, obs.y + 4);
@@ -1513,7 +1513,7 @@ export class GarlandBellSystem {
 
     // 0. 对可见软件窗口计算有界自适应运动前馈预测，使挂在窗口上的彩带与挂饰与 WindowDecorSystem 100% 同频跟手
     const effectiveObstacles: ObstacleRect[] = obstacles.map((obs) => {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') return obs;
+      if (obs.kind !== 'window') return obs;
       let st = this.winLeadStates.get(obs.id);
       if (!st) {
         st = { rawX: obs.x, rawY: obs.y, vx: 0, vy: 0, sinceMoveSec: 1, leadX: 0, leadY: 0 };
@@ -1712,7 +1712,7 @@ export class GarlandBellSystem {
         let landedOnWin: ObstacleRect | null = null;
         if (o.vy > 0) {
           for (const obs of obstacles) {
-            if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+            if (obs.kind !== 'window') continue;
             if (o.x >= obs.x + 8 && o.x <= obs.x + obs.width - 8) {
               const topY = obs.y - 4;
               if (prevY <= topY + 10 && o.y >= topY && o.y <= obs.y + 24) {
@@ -2034,7 +2034,7 @@ export class GarlandBellSystem {
 
     let winIdx = 0;
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       // 如果用户已经给该窗口手动挂了专用窗口灯串，不重复叠加
       if (this.garlands.some((g) => g.data.attachedWindowId === obs.id)) continue;
 

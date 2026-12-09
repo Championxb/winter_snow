@@ -287,7 +287,7 @@ export class AdventCalendarSystem {
     const cx = r.x + r.width * 0.5;
     const cy = r.y + r.height * 0.5;
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       if (
         cx >= obs.x - 40 &&
         cx <= obs.x + obs.width + 40 &&
@@ -327,7 +327,7 @@ export class AdventCalendarSystem {
 
     // 若拖放至某个软件窗口内部或紧邻外侧，自动附着跟随该窗口
     for (const obs of obstacles) {
-      if (obs.kind !== 'window' && obs.kind !== 'mock-window') continue;
+      if (obs.kind !== 'window') continue;
       if (
         cx >= obs.x - 40 &&
         cx <= obs.x + obs.width + 40 &&

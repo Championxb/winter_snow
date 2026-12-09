@@ -503,7 +503,7 @@ export class SnowPhysicsSystem {
 
   /** 判断窗口是否为最大化或贴近屏幕顶部的软件窗口（需要避让右上角控制按钮区） */
   public isMaximizedOrTopDockedWindow(rect: ObstacleRect): boolean {
-    if (rect.kind !== 'window' && rect.kind !== 'mock-window') return false;
+    if (rect.kind !== 'window') return false;
     return (
       Boolean((rect as ObstacleRect & { isMaximized?: boolean }).isMaximized) ||
       rect.y <= 16
@@ -517,7 +517,7 @@ export class SnowPhysicsSystem {
    * - 普通浮动窗口：返回 0，保持完整窗顶雪毯与左右圆润垂檐。
    */
   public getWindowCaptionClearWidth(rect: ObstacleRect): number {
-    if (rect.kind !== 'window' && rect.kind !== 'mock-window') return 0;
+    if (rect.kind !== 'window') return 0;
     const isMaxOrTopWide =
       Boolean((rect as ObstacleRect & { isMaximized?: boolean }).isMaximized) ||
       (rect.y <= 16 && rect.width >= this.width * 0.75);
@@ -809,7 +809,7 @@ export class SnowPhysicsSystem {
     for (const rect of obstacles) {
       if (rect.width < 16 || rect.height < 12) continue;
       seen.add(rect.id);
-      const isWindow = rect.kind === 'window' || rect.kind === 'mock-window';
+      const isWindow = rect.kind === 'window';
       const existing = this.caps.get(rect.id);
 
       if (!existing) {
@@ -1023,7 +1023,7 @@ export class SnowPhysicsSystem {
     // 移除已关闭/最小化的窗口或图标：将窗口顶部整条积雪化作多尺度雪块与冰凌级联坠落！
     for (const [id, cap] of this.caps.entries()) {
       if (!seen.has(id)) {
-        const isWin = cap.rect.kind === 'window' || cap.rect.kind === 'mock-window';
+        const isWin = cap.rect.kind === 'window';
         if (isWin) {
           this.collapseCapToChunks(cap, cap.kinematics.vx * 0.16, 12, true);
           this.windowClosedCallback?.(id, cap.rect);
@@ -1562,7 +1562,7 @@ export class SnowPhysicsSystem {
   public depositOnCap(obstacleId: string, hitX: number, amount: number, allowOverflow = false): boolean {
     const cap = this.caps.get(obstacleId);
     if (!cap) return false;
-    const isWindow = cap.rect.kind === 'window' || cap.rect.kind === 'mock-window';
+    const isWindow = cap.rect.kind === 'window';
     const maxCap = isWindow ? this.maxWindowCapHeight : this.maxIconCapHeight;
 
     const localX = hitX - cap.rect.x;
@@ -1784,7 +1784,7 @@ export class SnowPhysicsSystem {
       }
 
       // 0b. 窗口冰凌自然慢生长（40~60 秒完整长成）+ 严格清后冷却期（22 秒内严格为 0）+ 长冰凌周期滴水
-      const isWin = cap.rect.kind === 'window' || cap.rect.kind === 'mock-window';
+      const isWin = cap.rect.kind === 'window';
       if (cap.icicleCooldown > 0) {
         cap.icicleCooldown = Math.max(0, cap.icicleCooldown - safeDt);
         cap.icicleGrowth = 0;
@@ -1887,7 +1887,7 @@ export class SnowPhysicsSystem {
       if (f.layer >= 1 && this.caps.size > 0) {
         for (const cap of this.caps.values()) {
           const r = cap.rect;
-          if (r.kind !== 'window' && r.kind !== 'mock-window') continue;
+          if (r.kind !== 'window') continue;
           const pad = 16;
           if (
             f.x < r.x - pad ||
@@ -1943,7 +1943,7 @@ export class SnowPhysicsSystem {
         let hitObstacle = false;
         for (const [id, cap] of this.caps.entries()) {
           const r = cap.rect;
-          const isWin = r.kind === 'window' || r.kind === 'mock-window';
+          const isWin = r.kind === 'window';
 
           // 3A. 顶边动态雪面碰撞（同时兼容贴顶/最大化窗口，且自动避开右端 172px 控制按钮区）
           if (f.x >= r.x - 4 && f.x <= r.x + r.width + 4) {
@@ -2162,7 +2162,7 @@ export class SnowPhysicsSystem {
       if (ic.vy > 40 && this.caps.size > 0) {
         for (const cap of this.caps.values()) {
           const r = cap.rect;
-          if (r.kind !== 'window' && r.kind !== 'mock-window') continue;
+          if (r.kind !== 'window') continue;
           if (ic.x >= r.x + 2 && ic.x <= r.x + r.width - 2) {
             const slotIdx = Math.max(
               0,
@@ -2261,7 +2261,7 @@ export class SnowPhysicsSystem {
       if (c.vy > 25 && this.caps.size > 0) {
         for (const [id, cap] of this.caps.entries()) {
           const r = cap.rect;
-          if (r.kind !== 'window' && r.kind !== 'mock-window') continue;
+          if (r.kind !== 'window') continue;
           if (c.x >= r.x + 2 && c.x <= r.x + r.width - 2) {
             const slotIdx = Math.max(
               0,
@@ -2400,7 +2400,7 @@ export class SnowPhysicsSystem {
       const slots = cap.slots;
       const len = slots.length;
       if (len < 4) continue;
-      const isWin = cap.rect.kind === 'window' || cap.rect.kind === 'mock-window';
+      const isWin = cap.rect.kind === 'window';
 
       const forward = (cap.relaxParity & 1) === 0;
       cap.relaxParity = (cap.relaxParity + 1) & 1;
@@ -2775,9 +2775,9 @@ export class SnowPhysicsSystem {
     const t = timeSec ?? this.lastRenderTimeSec;
     ctx.save();
 
-    // 1. 仅绘制软件窗口（window / mock-window）的雪檐、侧霜与顶/底晶莹冰凌
+    // 1. 仅绘制软件窗口的雪檐、侧霜与顶/底晶莹冰凌
     for (const cap of this.caps.values()) {
-      const isWindow = cap.rect.kind === 'window' || cap.rect.kind === 'mock-window';
+      const isWindow = cap.rect.kind === 'window';
       if (!isWindow) continue;
       this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
     }
@@ -2808,7 +2808,7 @@ export class SnowPhysicsSystem {
     ctx.save();
 
     for (const cap of this.caps.values()) {
-      const isWindow = cap.rect.kind === 'window' || cap.rect.kind === 'mock-window';
+      const isWindow = cap.rect.kind === 'window';
       if (skipWindowOverlays && isWindow) continue;
       this.renderSingleCap(ctx, cap, editMode, showIcicles, t);
     }
@@ -2827,7 +2827,7 @@ export class SnowPhysicsSystem {
       const g = this.rollingGrains[i];
       const cap = this.caps.get(g.obstacleId);
       if (!cap) continue;
-      if (windowsOnly && cap.rect.kind !== 'window' && cap.rect.kind !== 'mock-window') continue;
+      if (windowsOnly && cap.rect.kind !== 'window') continue;
       const slotIdx = Math.max(
         0,
         Math.min(cap.slots.length - 1, Math.floor(g.localX / this.slotWidth))
@@ -2851,7 +2851,7 @@ export class SnowPhysicsSystem {
     t: number
   ): void {
     const { rect, slots, topIcicles, bottomIcicles, icicleGrowth, icicleCooldown, seedPhase } = cap;
-    const isWindow = rect.kind === 'window' || rect.kind === 'mock-window';
+    const isWindow = rect.kind === 'window';
     const isMaximizedWin =
       isWindow &&
       (Boolean((rect as ObstacleRect & { isMaximized?: boolean }).isMaximized) ||
@@ -2863,7 +2863,7 @@ export class SnowPhysicsSystem {
     const isBottomDocked = isWindow && rect.y + rect.height >= this.height - 16;
 
     // 在装扮编辑态下，绘制真实桌面图标与真实软件窗口的半透明对齐虚线框
-    if (editMode && rect.kind !== 'mock-icon' && rect.kind !== 'mock-window') {
+    if (editMode) {
       ctx.save();
       ctx.strokeStyle =
         rect.kind === 'window' ? 'rgba(130, 212, 255, 0.5)' : 'rgba(255, 224, 146, 0.52)';

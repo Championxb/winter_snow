@@ -25,7 +25,6 @@ internal sealed class ControlPanelWindow : Form
     private readonly WebView2 _webView;
     private readonly string _wwwrootPath;
     private readonly string _userDataDir;
-    private readonly string _userAudioDir;
     private readonly System.Windows.Forms.Timer _dragTimer;
 
     private bool _isReady;
@@ -54,20 +53,16 @@ internal sealed class ControlPanelWindow : Form
     public event Action<bool>? TopMostChanged;
     public event Action<bool>? VisibilityChanged;
     public event Action? PanelReady;
-    public event Action? PickLocalAudioRequested;
-    public event Action<string>? DeleteLocalAudioRequested;
 
     public ControlPanelWindow(
         string wwwrootPath,
         string userDataDir,
-        string userAudioDir,
         int? savedX,
         int? savedY,
         bool initialTopMost)
     {
         _wwwrootPath = wwwrootPath;
         _userDataDir = userDataDir;
-        _userAudioDir = userAudioDir;
         IsTopMostPinned = initialTopMost;
 
         // 设为与面板主色一致的深冬夜底色，彻底避免初始化黑屏或白屏闪烁
@@ -332,12 +327,6 @@ internal sealed class ControlPanelWindow : Form
                 _wwwrootPath,
                 CoreWebView2HostResourceAccessKind.Allow);
 
-            Directory.CreateDirectory(_userAudioDir);
-            core.SetVirtualHostNameToFolderMapping(
-                "useraudio.local",
-                _userAudioDir,
-                CoreWebView2HostResourceAccessKind.Allow);
-
             core.WebMessageReceived += OnWebMessageReceived;
             core.Navigate("https://wallpaper.local/index.html?standalonePanel=1");
         }
@@ -393,18 +382,6 @@ internal sealed class ControlPanelWindow : Form
                 {
                     JsonElement? payload = doc.RootElement.TryGetProperty("payload", out var pl) ? pl.Clone() : null;
                     PanelActionReceived?.Invoke(action, payload);
-                }
-            }
-            else if (msgType == "pickLocalAudio")
-            {
-                PickLocalAudioRequested?.Invoke();
-            }
-            else if (msgType == "deleteLocalAudio" && doc.RootElement.TryGetProperty("fileName", out var fnEl))
-            {
-                string? fileName = fnEl.GetString();
-                if (!string.IsNullOrWhiteSpace(fileName))
-                {
-                    DeleteLocalAudioRequested?.Invoke(fileName);
                 }
             }
         }

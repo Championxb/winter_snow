@@ -340,7 +340,7 @@ export class WindowDecorSystem {
 
   /** 判断某障碍物矩形是否为适合装饰的可见软件窗口（含最大化/贴顶窗口，剔除极小工具窗与离屏窗） */
   private isEligibleWindow(obs: ObstacleRect): boolean {
-    if (obs.kind !== 'window' && obs.kind !== 'mock-window') return false;
+    if (obs.kind !== 'window') return false;
     if (obs.width < MIN_DECOR_WIDTH || obs.height < MIN_DECOR_HEIGHT) return false;
     // 若窗口顶部已完全超出可见区域，跳过以免悬空绘制
     if (obs.y > this.height - 24 || obs.y + obs.height < 24) return false;

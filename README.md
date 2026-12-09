@@ -1,14 +1,14 @@
 <div align="center">
 
-# ❄️ Winter Snow · 冬夜圣诞桌面伴侣（WinterGlow）
+# ❄️ Winter Snow · 冬夜圣诞桌面伴侣（Windows 原生版）
 
-**一款面向 Windows 10 / 11 的交互式冬夜圣诞动态壁纸与透明桌面伴侣**
+**一款专为 Windows 10 / 11 打造的交互式冬夜圣诞动态壁纸与透明桌面伴侣**
 
-采用 **TypeScript + Vite + Canvas 2D + Three.js + Web Audio** 混合渲染引擎与 **.NET 8 + WebView2** 原生轻量 Windows 宿主双端架构，参考 [Deck the Desktop](https://www.cognitivedistortion.com/screensavers/christmas) 交互理念深度扩展打造。
+采用 **.NET 8 + WebView2（x64 PerMonitorV2）** 原生轻量 Windows 宿主与内嵌 **TypeScript + Vite + Canvas 2D + Web Audio** 物理渲染引擎构建，仅保留 Windows 原生运行所需核心代码与精简资源，无多余第三方壁纸平台依赖。
 
 ![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D6?style=flat-square&logo=windows)
 ![Host](https://img.shields.io/badge/.NET-8.0%20%2B%20WebView2-512BD4?style=flat-square&logo=dotnet)
-![Frontend](https://img.shields.io/badge/Frontend-TypeScript%20%2B%20Vite%20%2B%20Three.js-3178C6?style=flat-square&logo=typescript)
+![Engine](https://img.shields.io/badge/Engine-TypeScript%20%2B%20Canvas%202D%20%2B%20Web%20Audio-3178C6?style=flat-square&logo=typescript)
 ![Privacy](https://img.shields.io/badge/Privacy-100%25%20%E6%9C%AC%E5%9C%B0%E7%A6%BB%E7%BA%BF-2EA043?style=flat-square)
 
 <br />
@@ -25,19 +25,19 @@
 
 ### 1. 深色毛玻璃控制中心 & 25 天木屋圣诞倒数日历
 
-点击右下角悬浮胶囊、系统托盘圣诞树图标，或按下全局快捷键 `Ctrl + Alt + C`，即可唤出暖金毛玻璃控制中心，自由切换场景、调节 7 项冬夜环境音效，并在桌面挂出可逐日解锁掉落物理惊喜的 **25 天木屋倒数日历**。
+点击右下角悬浮胶囊、系统托盘圣诞树图标，或按下全局快捷键 `Ctrl + Alt + C`，即可唤出独立暖金毛玻璃控制中心窗体，自由切换场景、调节 7 项冬夜环境音效，并在桌面挂出可逐日解锁掉落物理惊喜的 **25 天木屋倒数日历**。
 
 ![控制中心与 25 天木屋倒数日历](docs/images/preview-control-center.jpg)
 
 ### 2. 自由装扮工坊 & 6 类自主 AI 圣诞伙伴团
 
-在「装饰」面板中可自由增减 **雪人、小企鹅、驯鹿、北极熊、圣诞小精灵、姜饼人** 6 类自主互动伙伴，并自由摆放圣诞树、手堆雪人、拖拽挂彩灯、挂饰件与装扮软件窗口。
+在「装饰」面板中可自由增减 **雪人、小企鹅、驯鹿、北极熊、圣诞小精灵、姜饼人** 6 类自主互动伙伴，并自由摆放圣诞树、手堆雪人、拖拽挂彩灯、挂饰件与装扮真实 Windows 软件窗口。
 
 ![装饰工坊与圣诞伙伴团](docs/images/preview-decorate-panel.jpg)
 
 ### 3. 四套精选冬夜实景壁纸一览
 
-除支持透明置顶穿透模式外，内置 4 套不同氛围的高清冬夜圣诞实景（均融合实时极光、飘雪景深、暖光氛围与视差交互），并支持一键设为 Windows 系统壁纸：
+除支持透明置顶穿透模式外，内置 4 套不同氛围的高清冬夜圣诞实景（均融合实时极光、飘雪景深、暖光氛围与视差交互），并支持一键设为 Windows 系统桌面壁纸：
 
 | 🏰 古堡雪峰广场 (`alpine-castle-square`) | 🏘️ 中世纪圣诞雪街 (`medieval-snow-street`) |
 | :---: | :---: |
@@ -49,14 +49,14 @@
 
 ## ✨ 核心特性
 
-1. **双运行模式 + 多显示器联动**
-   - **桌面底层动态壁纸模式（WorkerW）**：嵌入 Windows 桌面底层无缝运行，兼容导出至 **Wallpaper Engine** 与 **Lively Wallpaper**。
+1. **Windows 双运行模式 + 多显示器联动**
+   - **桌面底层动态壁纸模式（WorkerW）**：通过 Win32 `WorkerW` 无缝嵌入 Windows 桌面底层，并在高 DPI 缩放屏（125%/150%）下保持像素级精准交互。
    - **透明置顶穿透伴侣模式（Overlay）**：基于 DWM 真 Alpha 透明与 `WS_EX_TRANSPARENT` 鼠标穿透，三层景深雪花直接飘过浏览器、编辑器与文件资源管理器前方，下方软件 **100% 正常可点**。
    - **空闲屏保与全屏省电**：支持离开电脑 `1~15` 分钟自动启动冬季屏保，以及全屏游戏/观影时自动暂停渲染省电。
-   - **多显示器独立渲染 & 跨屏接力**：支持所有屏幕独立渲染与交互，铲雪车、驯鹿雪橇与流星可无缝跨屏飞越。
+   - **多显示器独立渲染 & 跨屏接力**：支持所有屏幕独立渲染与全局鼠标视差同步，铲雪车、驯鹿雪橇与流星可无缝跨屏飞越。
 
-2. **真实软件窗口 & 桌面图标物理积雪与晶莹冰凌**
-   - 原生宿主以高频实时追踪所有非最大化 Windows 窗口与文件资源管理器（`CabinetWClass`）顶边及桌面图标，自动进行 Z-order 遮挡剔除。
+2. **真实 Windows 软件窗口 & 桌面图标物理积雪与晶莹冰凌**
+   - 原生宿主实时追踪非最大化 Windows 软件窗口、文件资源管理器（`CabinetWClass`）顶边及桌面图标，自动进行 Z-order 遮挡剔除与窗口右上角控制按钮保护避让。
    - 雪花会在窗口顶边逐渐堆起圆润雪帽、底边生长晶莹冰凌；**关闭或最小化窗口时，整条积雪与冰凌立即碎裂并随重力坠落汇入底雪**；左右晃动窗口可瞬间抖落积雪。
 
 3. **底部实时积雪高度图 + 定时/手动圣诞红迷你铲雪车**
@@ -88,82 +88,67 @@
 
 ```text
 winter_snow/
-├── web/                              # 前端物理渲染引擎 (Vite + TypeScript + Canvas 2D + Three.js)
-│   ├── public/                       # 静态资源：壁纸、分层前景、3D GLB 模型、PBR 贴图、雪车精灵与壁纸清单
-│   │   ├── wallpapers/               # 高清冬夜场景壁纸
-│   │   ├── layers/                   # 多层视差前景与遮挡层
-│   │   ├── models/                   # Three.js 3D 场景模型 (.glb)
-│   │   ├── textures/                 # HDRI 环境光与雪地/冰面/岩石 PBR 贴图
-│   │   ├── sprites/                  # 迷你铲雪车精灵贴图
-│   │   ├── project.json              # Wallpaper Engine 清单
-│   │   └── LivelyInfo.json           # Lively Wallpaper 清单
-│   └── src/
-│       ├── engine/                   # SceneManager、Wallpapers 目录、本地状态持久化
-│       ├── systems/                  # 飘雪物理、高度图、铲雪车、雪人、圣诞伙伴、圣诞树、彩灯挂饰、窗口装饰、倒数日历、烟花雪橇、Three.js 3D 引擎等
-│       ├── audio/                    # Web Audio 场景感知程序化冬夜音效引擎
-│       ├── bridge/                   # HostBridge 双端通信与浏览器模拟窗口/图标
-│       ├── ui/                       # 深色毛玻璃控制中心与悬浮快捷胶囊
-│       └── __tests__/                # Vitest 物理与交互单元测试
 ├── host/
 │   └── ChristmasWallpaperHost/       # Windows 原生轻量宿主 (.NET 8 WinForms + WebView2, x64 PerMonitorV2)
-│       ├── Core/                     # 壁纸管理、独立控制面板、系统托盘、窗口特效叠加层、本地配置存储
+│       ├── Program.cs                # 单实例启动入口（支持 --preview 独立窗口调试）
+│       ├── Core/                     # 壁纸管理、独立控制面板窗体、系统托盘、窗口特效叠加层、本地配置存储
 │       └── Native/                   # WorkerW 桌面嵌入、窗口边界/桌面图标追踪、全局鼠标钩子、全屏检测
+├── web/                              # WebView2 内嵌前端物理渲染引擎 (Vite + TypeScript + Canvas 2D + Web Audio)
+│   ├── public/                       # 精简静态资源（仅保留 4 套活跃场景所需壁纸与分层遮挡/前景图）
+│   │   ├── wallpapers/               # 4 套高清冬夜场景壁纸
+│   │   └── layers/                   # 多层视差前景与深度遮挡层
+│   └── src/
+│       ├── engine/                   # SceneManager、Wallpapers 目录、本地状态持久化
+│       ├── systems/                  # 飘雪物理、高度图、铲雪车、雪人、圣诞伙伴、圣诞树、彩灯挂饰、窗口装饰、倒数日历、烟花雪橇等
+│       ├── audio/                    # Web Audio 7 路场景感知程序化冬夜音效引擎
+│       ├── bridge/                   # Windows WebView2 原生通信桥接层 (HostBridge)
+│       ├── ui/                       # 深色毛玻璃控制中心与右下角悬浮快捷胶囊
+│       └── __tests__/                # Vitest 物理与交互单元测试
 ├── scripts/
-│   ├── build-all.ps1                 # 一键测试 + 构建前端 + 同步 wwwroot + 编译 .NET 8 宿主
-│   └── export-web-wallpaper.ps1      # 一键导出 Wallpaper Engine / Lively Wallpaper 独立壁纸包
+│   └── build-all.ps1                 # 一键测试 + 构建内嵌前端 + 同步 wwwroot + 编译 .NET 8 Release 宿主
 └── docs/
-    └── images/                       # README 展示效果图
+    └── images/                       # README 运行效果图
 ```
 
 ---
 
-## 🚀 快速开始
+## 🚀 快速构建与运行（Windows）
 
 ### 环境要求
 
-- **仅浏览器预览 / 前端开发**：Node.js 18+（建议 20+）
-- **构建 Windows 原生桌面伴侣**：Windows 10 / 11 (x64)、[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)、Microsoft Edge WebView2 Runtime（Windows 11 默认自带）
+- **操作系统**：Windows 10 / 11 (x64)
+- **构建工具**：[Node.js 18+](https://nodejs.org/)、[.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- **运行环境**：Microsoft Edge WebView2 Runtime（Windows 11 默认自带）
 
-### 方式一：浏览器热更新预览（最快体验）
+### 一键全栈构建
 
-```powershell
-cd web
-npm install
-npm run dev
-```
-
-打开终端显示的本地预览地址（默认 `http://localhost:5173/`）即可体验完整交互：直接拖拽或左右晃动内置的模拟「文件资源管理器」窗口，体验窗口积雪、冰凌坠落、点击关闭落雪、逐球堆雪人、圣诞伙伴团与 25 天倒数日历。
-
-### 方式二：一键构建并运行 Windows 原生桌面伴侣
-
-在仓库根目录执行：
+在仓库根目录打开 PowerShell 执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build-all.ps1
 ```
 
-该脚本会自动完成前端单元测试、Vite 生产构建、同步资源到宿主 `wwwroot`，并编译 Release x64 原生程序。构建完成后运行：
+该脚本会自动完成：
+1. 前端单元测试（Vitest）与 TypeScript / Vite 生产构建
+2. 同步前端渲染产物到 `host\ChristmasWallpaperHost\wwwroot`
+3. 编译 `.NET 8` Windows 原生宿主程序（Release x64）
 
-```powershell
-.\host\ChristmasWallpaperHost\bin\Release\net8.0-windows\ChristmasWallpaperHost.exe
-```
+### 运行方式
 
-> 提示：启动时传入 `--preview` 参数可在独立窗口中运行调试，不嵌入桌面底层。
+- **正常桌面运行（嵌入桌面底层 / 透明伴侣模式）**：
+  ```powershell
+  .\host\ChristmasWallpaperHost\bin\Release\net8.0-windows\ChristmasWallpaperHost.exe
+  ```
+- **独立窗口调试模式（不嵌入桌面底层）**：
+  ```powershell
+  .\host\ChristmasWallpaperHost\bin\Release\net8.0-windows\ChristmasWallpaperHost.exe --preview
+  ```
 
-### 方式三：导出 Wallpaper Engine / Lively Wallpaper 壁纸包
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\export-web-wallpaper.ps1
-```
-
-导出产物位于 `dist\web-wallpaper-pack\`：
-- **Wallpaper Engine**：在壁纸编辑器中选择「从文件打开」，指向导出目录中的 `index.html` 或 `project.json`。
-- **Lively Wallpaper**：直接将整个 `web-wallpaper-pack` 文件夹拖入 Lively 主窗口即可。
-
-### 开发测试命令
+### 前端开发与测试命令
 
 ```powershell
 cd web
+npm install
 npm run typecheck   # TypeScript 静态类型检查
 npm run test        # 运行 Vitest 物理与交互单元测试
 npm run build       # 类型检查并执行 Vite 生产构建
@@ -177,14 +162,14 @@ npm run build       # 类型检查并执行 Vite 生产构建
 | :--- | :--- |
 | **`Ctrl + Alt + C`** | 全局热键：一键呼出 / 收起暖金毛玻璃控制中心 |
 | **`Esc`** | 退出装扮编辑模式，立即恢复桌面鼠标穿透 |
-| **单击系统托盘圣诞树图标** | 打开控制中心或右键菜单切换运行模式、快捷清雪、开机自启等 |
+| **单击系统托盘圣诞树图标** | 打开控制中心，或右键菜单切换运行模式、快捷清雪、开机自启等 |
 | **左右快速晃动软件窗口** | 瞬间抖落该窗口顶部的积雪与底边冰凌 |
 | **关闭 / 最小化积雪窗口** | 窗口顶部整条积雪碎裂成雪团与断冰，重力坠落融入底雪 |
 | **点击圣诞树** | 摇曳树枝并掉落可用于装饰雪人手臂的松枝 |
-| **右键已摆放元素 / 倒数日历** | 快捷检查、微调或收起对应装扮 |
+| **右键已摆放元素 / 倒数日历** | 快捷编辑、拖拽移动或收起对应装扮 |
 
 ---
 
 ## 📄 开源说明
 
-本项目仅供学习、桌面美化与个人兴趣交流使用。欢迎 Star ⭐ 与提交 Issue / PR！
+本项目仅供学习、Windows 桌面美化与个人兴趣交流使用。欢迎 Star ⭐ 与提交 Issue / PR！

@@ -44,7 +44,6 @@ internal sealed class WallpaperWindow : Form
     private readonly WebView2 _webView;
     private readonly string _wwwrootPath;
     private readonly string _userDataDir;
-    private readonly string _userAudioDir;
     private readonly bool _previewWindowMode;
 
     private string _lastObstaclesHash = string.Empty;
@@ -70,14 +69,11 @@ internal sealed class WallpaperWindow : Form
     public event Action<string>? SystemWallpaperRequested;
     public event Action<string>? PanelSnapshotReceived;
     public event Action<WallpaperWindow, JsonElement>? CrossScreenRelayRequested;
-    public event Action<WallpaperWindow>? PickLocalAudioRequested;
-    public event Action<string>? DeleteLocalAudioRequested;
 
     public WallpaperWindow(
         Screen screen,
         string wwwrootPath,
         string userDataDir,
-        string userAudioDir,
         bool previewWindowMode,
         string initialRunMode)
     {
@@ -86,7 +82,6 @@ internal sealed class WallpaperWindow : Form
         DpiScale = Win32Interop.GetScreenDpiScale(screen);
         _wwwrootPath = wwwrootPath;
         _userDataDir = userDataDir;
-        _userAudioDir = userAudioDir;
         _previewWindowMode = previewWindowMode;
         RunMode = initialRunMode == "wallpaper" ? "wallpaper" : "overlay";
 
@@ -184,12 +179,6 @@ internal sealed class WallpaperWindow : Form
             core.SetVirtualHostNameToFolderMapping(
                 "wallpaper.local",
                 _wwwrootPath,
-                CoreWebView2HostResourceAccessKind.Allow);
-
-            Directory.CreateDirectory(_userAudioDir);
-            core.SetVirtualHostNameToFolderMapping(
-                "useraudio.local",
-                _userAudioDir,
                 CoreWebView2HostResourceAccessKind.Allow);
 
             core.WebMessageReceived += OnWebMessageReceived;
@@ -662,12 +651,6 @@ internal sealed class WallpaperWindow : Form
         }
     }
 
-    public void PushLocalAudioPicked(IReadOnlyList<LocalAudioTrackDto> tracks)
-    {
-        if (!IsReady) return;
-        PostMessage(new { type = "localAudioPicked", tracks });
-    }
-
     private void PostMessage(object payload)
     {
         PostRawJson(JsonSerializer.Serialize(payload));
@@ -809,18 +792,6 @@ internal sealed class WallpaperWindow : Form
                 bool openPanel = !doc.RootElement.TryGetProperty("openPanel", out var op) || op.GetBoolean();
                 string? tab = doc.RootElement.TryGetProperty("tab", out var tb) ? tb.GetString() : null;
                 EnterEditModeRequested?.Invoke(openPanel, tab);
-            }
-            else if (msgType == "pickLocalAudio")
-            {
-                PickLocalAudioRequested?.Invoke(this);
-            }
-            else if (msgType == "deleteLocalAudio" && doc.RootElement.TryGetProperty("fileName", out var fnEl))
-            {
-                string? fileName = fnEl.GetString();
-                if (!string.IsNullOrWhiteSpace(fileName))
-                {
-                    DeleteLocalAudioRequested?.Invoke(fileName);
-                }
             }
         }
         catch

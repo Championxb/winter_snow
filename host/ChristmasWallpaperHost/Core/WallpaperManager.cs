@@ -78,7 +78,6 @@ internal sealed class WallpaperManager : IDisposable
     private bool _autoPaused;
     private bool _inEditMode;
     private volatile bool _inCanvasToolMode;
-    private volatile bool _isPickingLocalAudio;
     private bool _idleScreenSaverActive;
 
     /// <summary>
@@ -188,14 +187,11 @@ internal sealed class WallpaperManager : IDisposable
         _controlPanel = new ControlPanelWindow(
             _wwwrootPath,
             _store.WebViewDataDir,
-            _store.UserAudioDir,
             Config.ControlPanelX,
             Config.ControlPanelY,
             Config.ControlPanelTopMost);
 
         _controlPanel.PanelActionReceived += OnControlPanelAction;
-        _controlPanel.PickLocalAudioRequested += () => RequestPickLocalAudio(preferControlPanelOwner: true, sourceWindow: null);
-        _controlPanel.DeleteLocalAudioRequested += OnDeleteLocalAudioRequested;
         _controlPanel.PositionSaved += (x, y) =>
         {
             Config.ControlPanelX = x;
@@ -278,15 +274,13 @@ internal sealed class WallpaperManager : IDisposable
                 new BoundsRectDto(screen.Bounds.X, screen.Bounds.Y, screen.Bounds.Width, screen.Bounds.Height),
                 vDto);
 
-            var win = new WallpaperWindow(screen, _wwwrootPath, _store.WebViewDataDir, _store.UserAudioDir, _previewMode, Config.RunMode)
+            var win = new WallpaperWindow(screen, _wwwrootPath, _store.WebViewDataDir, _previewMode, Config.RunMode)
             {
                 MonitorIndex = idx,
                 MonitorLayout = layout,
             };
             win.WebReady += OnWindowWebReady;
             win.SceneStateSaved += OnSceneStateSaved;
-            win.PickLocalAudioRequested += src => RequestPickLocalAudio(preferControlPanelOwner: false, sourceWindow: src);
-            win.DeleteLocalAudioRequested += OnDeleteLocalAudioRequested;
             win.ExitEditModeRequested += () => SetCanvasToolMode(false);
             win.EnterEditModeRequested += (openPanel, tab) =>
             {
@@ -734,24 +728,6 @@ internal sealed class WallpaperManager : IDisposable
             return;
         }
 
-        if (action == "pickLocalAudio")
-        {
-            RequestPickLocalAudio(preferControlPanelOwner: true, sourceWindow: null);
-            return;
-        }
-
-        if (action == "deleteLocalAudio")
-        {
-            string? fn = payload.HasValue && payload.Value.TryGetProperty("fileName", out var delFnEl)
-                ? delFnEl.GetString()
-                : null;
-            if (!string.IsNullOrWhiteSpace(fn))
-            {
-                OnDeleteLocalAudioRequested(fn);
-            }
-            return;
-        }
-
         // 需要多屏同步的纯参数与指令操作，广播到全部屏幕；其余装扮实体操作由主屏执行并持久化
         bool isCompanionAction = action.Contains("Companion", StringComparison.OrdinalIgnoreCase);
         bool broadcastAll = isCompanionAction || action is "patchSettings" or "toggleSnowing" or "clearSnow"
@@ -908,122 +884,6 @@ internal sealed class WallpaperManager : IDisposable
         return true;
     }
 
-    private void RequestPickLocalAudio(bool preferControlPanelOwner, WallpaperWindow? sourceWindow)
-    {
-        if (_isPickingLocalAudio) return;
-
-        Control? invokeHost = null;
-        if (preferControlPanelOwner && _controlPanel != null && !_controlPanel.IsDisposed && _controlPanel.IsHandleCreated)
-        {
-            invokeHost = _controlPanel;
-        }
-        else if (sourceWindow != null && !sourceWindow.IsDisposed && sourceWindow.IsHandleCreated)
-        {
-            invokeHost = sourceWindow;
-        }
-        else if (_controlPanel != null && !_controlPanel.IsDisposed && _controlPanel.IsHandleCreated)
-        {
-            invokeHost = _controlPanel;
-        }
-        else if (PrimaryWindow is { IsDisposed: false, IsHandleCreated: true } primary)
-        {
-            invokeHost = primary;
-        }
-
-        if (invokeHost == null) return;
-
-        // 严禁在 WebView2 WebMessageReceived 同步回调栈内直接调用模态 OpenFileDialog.ShowDialog（防止重入死锁），
-        // 统一通过 BeginInvoke 延后到主 STA UI 线程下一消息片安全弹出。
-        invokeHost.BeginInvoke(() => ShowPickLocalAudioDialog(preferControlPanelOwner, sourceWindow));
-    }
-
-    private void ShowPickLocalAudioDialog(bool preferControlPanelOwner, WallpaperWindow? sourceWindow)
-    {
-        if (_isPickingLocalAudio) return;
-        _isPickingLocalAudio = true;
-
-        try
-        {
-            IWin32Window? owner = ResolveDialogOwner(preferControlPanelOwner, sourceWindow);
-
-            using var dialog = new OpenFileDialog
-            {
-                Title = "选择本地圣诞音乐（支持多选）",
-                Filter = "音频文件 (*.mp3;*.wav;*.ogg;*.m4a;*.flac;*.aac)|*.mp3;*.wav;*.ogg;*.m4a;*.flac;*.aac|所有文件 (*.*)|*.*",
-                FilterIndex = 1,
-                Multiselect = true,
-                CheckFileExists = true,
-                RestoreDirectory = true,
-                DereferenceLinks = true,
-            };
-
-            DialogResult result = owner != null ? dialog.ShowDialog(owner) : dialog.ShowDialog();
-            if (result != DialogResult.OK || dialog.FileNames.Length == 0)
-            {
-                return;
-            }
-
-            var imported = new List<LocalAudioTrackDto>(dialog.FileNames.Length);
-            foreach (string filePath in dialog.FileNames)
-            {
-                var track = _store.ImportLocalAudioFile(filePath);
-                if (track != null)
-                {
-                    imported.Add(track);
-                }
-            }
-
-            if (imported.Count == 0) return;
-
-            var target = PrimaryWindow ?? sourceWindow;
-            if (target != null && !target.IsDisposed)
-            {
-                target.PushLocalAudioPicked(imported);
-            }
-        }
-        catch
-        {
-            // 忽略文件选择框异常，确保宿主进程稳定运行
-        }
-        finally
-        {
-            _isPickingLocalAudio = false;
-        }
-    }
-
-    private IWin32Window? ResolveDialogOwner(bool preferControlPanelOwner, WallpaperWindow? sourceWindow)
-    {
-        if (_controlPanel != null && !_controlPanel.IsDisposed && _controlPanel.IsHandleCreated && _controlPanel.Visible)
-        {
-            if (preferControlPanelOwner || !_previewMode)
-            {
-                return _controlPanel;
-            }
-        }
-
-        var win = sourceWindow is { IsDisposed: false } ? sourceWindow : PrimaryWindow;
-        if (win != null && !win.IsDisposed && win.IsHandleCreated && win.Visible)
-        {
-            // 预览窗口或独立顶层透明窗可直接作为 Owner；嵌入 WorkerW 的壁纸子窗避免作为模态框 Owner 以防对话框被压在底层
-            if (_previewMode || win.RunMode == "overlay")
-            {
-                return win;
-            }
-        }
-
-        if (_controlPanel != null && !_controlPanel.IsDisposed && _controlPanel.IsHandleCreated && _controlPanel.Visible)
-        {
-            return _controlPanel;
-        }
-
-        return null;
-    }
-
-    private void OnDeleteLocalAudioRequested(string fileName)
-    {
-        _store.DeleteLocalAudioFile(fileName);
-    }
-
     public void SetDockPillVisible(bool visible)
     {
         if (Config.ShowDockPill == visible) return;
@@ -1176,7 +1036,7 @@ internal sealed class WallpaperManager : IDisposable
     /// </summary>
     private bool ShouldSwallowGlobalMouseDown(int px, int py, int button)
     {
-        if (_autoPaused || _isPickingLocalAudio) return false;
+        if (_autoPaused) return false;
         if (Config.RunMode != "wallpaper") return false;
         if (_controlPanel != null && _controlPanel.ContainsScreenPoint(px, py)) return false;
 
@@ -1224,7 +1084,7 @@ internal sealed class WallpaperManager : IDisposable
 
     private void DispatchMouseMoveTick()
     {
-        if (_autoPaused || _isPickingLocalAudio) return;
+        if (_autoPaused) return;
         if (!_mouseHook.TryConsumeLatestMove(out int mx, out int my)) return;
 
         // 鼠标位于独立控制面板上时，完全由控制面板自身处理交互，绝不向桌面壁纸透传误触
@@ -1354,7 +1214,7 @@ internal sealed class WallpaperManager : IDisposable
 
     private void OnGlobalMouseDown(int px, int py, int button)
     {
-        if (_autoPaused || _isPickingLocalAudio) return;
+        if (_autoPaused) return;
         if (_controlPanel != null && _controlPanel.ContainsScreenPoint(px, py)) return;
         if (_windows.Count == 0) return;
 
@@ -1363,7 +1223,7 @@ internal sealed class WallpaperManager : IDisposable
 
         primary.BeginInvoke(() =>
         {
-            if (_autoPaused || _isPickingLocalAudio) return;
+            if (_autoPaused) return;
             if (_controlPanel != null && _controlPanel.ContainsScreenPoint(px, py)) return;
 
             var physPt = new Point(px, py);
@@ -1438,7 +1298,6 @@ internal sealed class WallpaperManager : IDisposable
 
     private void OnGlobalMouseUp(int px, int py, int button)
     {
-        if (_isPickingLocalAudio) return;
         if (_windows.Count == 0) return;
         var primary = PrimaryWindow;
         if (primary == null || primary.IsDisposed) return;
@@ -1490,7 +1349,7 @@ internal sealed class WallpaperManager : IDisposable
 
     private void OnGlobalClickCandidate(int px, int py)
     {
-        if (_autoPaused || _isPickingLocalAudio) return;
+        if (_autoPaused) return;
         if (_controlPanel != null && _controlPanel.ContainsScreenPoint(px, py)) return;
         if (IsPointInWindowCaptionControls(new Point(px, py))) return;
         if (_windows.Count == 0) return;

@@ -21,7 +21,6 @@ import {
   type PhotorealClickResult,
   type TownOccluderLayer,
 } from './PhotorealTownScene';
-import { ThreeWorldEngine, type ThreeClickResult, type ThreePlaceTreeResult } from './ThreeWorldEngine';
 
 interface SceneSmokePuff {
   /** 相对底图的归一化坐标 */
@@ -134,8 +133,6 @@ export class BackgroundRenderer {
   private photorealTown: PhotorealTownScene;
   /** WebGL 体积光线步进北极光渲染引擎（无 WebGL 时自动无缝降级至高斯柔雾离屏合成） */
   private auroraRenderer = new AuroraRenderer();
-  /** 100% 真 3D 实体冬夜圣诞世界实时引擎（基于开源 Three.js，按需懒初始化） */
-  private threeWorld: ThreeWorldEngine | null = null;
   private elapsedSec = 0;
 
   constructor(width: number, height: number) {
@@ -168,11 +165,6 @@ export class BackgroundRenderer {
   /** 判断指定壁纸 ID 是否为写实动态循环老城/雪山广场场景 */
   public isPhotorealTownActive(wallpaperId: string): boolean {
     return isPhotorealTownId(wallpaperId);
-  }
-
-  /** 判断指定壁纸 ID 是否为 Three.js 100% 真 3D 实体冬夜世界 */
-  public isThree3DWorldActive(wallpaperId: string): boolean {
-    return wallpaperId === 'native-3d-world';
   }
 
   public setUserWarmthCount(count: number): void {
@@ -217,19 +209,11 @@ export class BackgroundRenderer {
     return this.photorealTown.getDrawRect();
   }
 
-  private getOrCreateThreeWorld(): ThreeWorldEngine {
-    if (!this.threeWorld) {
-      this.threeWorld = new ThreeWorldEngine(this.width, this.height);
-    }
-    return this.threeWorld;
-  }
-
   public resize(width: number, height: number, dpr?: number): void {
     this.width = Math.max(320, width);
     this.height = Math.max(240, height);
     this.nativeScenes?.resize(this.width, this.height);
     this.photorealTown?.resize(this.width, this.height, dpr);
-    this.threeWorld?.resize(this.width, this.height);
     this.initStars();
     this.rebuildStaticSkyCache();
   }
@@ -526,19 +510,7 @@ export class BackgroundRenderer {
         shadowTintRgb: [58, 88, 132],
         warmTintRgb: [255, 226, 176],
       });
-      if (this.isThree3DWorldActive(activeWp.id)) {
-        const world = this.getOrCreateThreeWorld();
-        world.update(
-          dt,
-          this.elapsedSec,
-          effNormX,
-          effNormY,
-          settings.windStrength,
-          settings.auroraIntensity,
-          settings.houseLightsOn,
-          settings.parallaxStrength
-        );
-      } else if (activeWp.nativeThemeId) {
+      if (activeWp.nativeThemeId) {
         this.nativeScenes.update(dt, activeWp.nativeThemeId, settings.windStrength, settings.houseLightsOn);
       }
     }
@@ -612,14 +584,6 @@ export class BackgroundRenderer {
         () => this.renderScenicShootingStars(ctx)
       );
       this.lastBackdropDrawRect = { ...this.photorealTown.getDrawRect() };
-      return;
-    }
-
-    // 1.2 Three.js 100% 真 3D 实体冬夜圣诞世界（锐利雪峰、冰河、6座可真实开关灯3D建筑、真3D圣诞树与3D驯鹿雪橇！）
-    if (this.isThree3DWorldActive(item.id)) {
-      const world = this.getOrCreateThreeWorld();
-      world.renderToCanvas(ctx, this.width, this.height);
-      this.renderScenicShootingStars(ctx);
       return;
     }
 
@@ -975,15 +939,6 @@ export class BackgroundRenderer {
     py: number,
     wallpaperId: string
   ): { hit: boolean; cx: number; midY: number; topY: number; w: number } {
-    if (this.isThree3DWorldActive(wallpaperId)) {
-      const res = this.getOrCreateThreeWorld().handleClickAtScreen(px, py);
-      if (res.kind === 'tree') {
-        const cx = res.screenX ?? px;
-        const midY = res.screenY ?? py;
-        return { hit: true, cx, midY, topY: midY - 90, w: 120 };
-      }
-      return { hit: false, cx: 0, midY: 0, topY: 0, w: 0 };
-    }
     if (isNativeSceneId(wallpaperId)) {
       const res = this.nativeScenes.hitTestHeroTree(px, py, wallpaperId, this.parallaxX, this.parallaxY);
       if (res.hit) {
@@ -1004,60 +959,10 @@ export class BackgroundRenderer {
     return { hit, cx, midY: (y0 + y1) * 0.5, topY: y0, w: x1 - x0 };
   }
 
-  /** 命中测试并切换原生场景 Layer 3 中景木屋/教堂/玻璃暖房或 Three.js 真 3D 建筑真实光源开关 */
+  /** 命中测试并切换原生场景 Layer 3 中景木屋/玻璃暖房真实光源开关 */
   public tryClickNativeHouse(px: number, py: number, wallpaperId: string, defaultLit: boolean): boolean {
-    if (this.isThree3DWorldActive(wallpaperId)) {
-      const res = this.getOrCreateThreeWorld().handleClickAtScreen(px, py);
-      return res.kind === 'building';
-    }
     if (!isNativeSceneId(wallpaperId)) return false;
     return this.nativeScenes.tryToggleHouseAt(px, py, wallpaperId, this.parallaxX, this.parallaxY, defaultLit);
-  }
-
-  /** Three.js 真 3D 世界射线点击统一入口（近/中/远景任意建筑真实开关灯或任意 3D 圣诞树摇晃切灯） */
-  public handle3DWorldClick(px: number, py: number, wallpaperId: string): ThreeClickResult {
-    if (!this.isThree3DWorldActive(wallpaperId)) return { kind: 'none' };
-    return this.getOrCreateThreeWorld().handleClickAtScreen(px, py);
-  }
-
-  /** 在真 3D 地形任意远/中/近雪坡位置种下一棵真 3D 立体圣诞树 */
-  public place3DTreeAtScreen(
-    px: number,
-    py: number,
-    wallpaperId: string,
-    lightMode: TreeLightMode = 'festive'
-  ): ThreePlaceTreeResult {
-    if (!this.isThree3DWorldActive(wallpaperId)) return { placed: false };
-    return this.getOrCreateThreeWorld().place3DTreeAtScreen(px, py, lightMode);
-  }
-
-  /** 右键射线删除用户种下的某棵 3D 圣诞树 */
-  public remove3DTreeAtScreen(px: number, py: number, wallpaperId: string): boolean {
-    if (!this.isThree3DWorldActive(wallpaperId)) return false;
-    return this.getOrCreateThreeWorld().remove3DTreeAtScreen(px, py);
-  }
-
-  public clearPlaced3DTrees(): number {
-    return this.threeWorld ? this.threeWorld.clearPlaced3DTrees() : 0;
-  }
-
-  public getPlaced3DTreeCount(): number {
-    return this.threeWorld ? this.threeWorld.getPlaced3DTreeCount() : 0;
-  }
-
-  /** 触发真 3D 精细立体圣诞老人与 4 匹奔跑驯鹿雪橇飞越 3D 山谷 */
-  public trigger3DSleigh(wallpaperId: string): boolean {
-    if (!this.isThree3DWorldActive(wallpaperId)) return false;
-    this.getOrCreateThreeWorld().triggerSleigh();
-    return true;
-  }
-
-  public get3DBuildingLightStates(): Record<string, boolean> {
-    return this.getOrCreateThreeWorld().getBuildingLightStates();
-  }
-
-  public is3DWebGLActive(): boolean {
-    return this.threeWorld ? this.threeWorld.isWebGLActive() : false;
   }
 
   /** 命中测试：鼠标是否扫过 A×B 旗舰场景右上角新海诚吹制琉璃风铃（供 SceneManager 触发风铃音效） */
